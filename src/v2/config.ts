@@ -192,6 +192,7 @@ export const DEPLOYMENTS: Record<number, Deployment> = {
   56: {
     deployedBlock: 119_401_450,
     native: 'BNB',
+    rpc: CHAINS[56]!.rpc,
     // FDUSD goes in directly: the Entrypoint takes it, and it has no router.
     tokens: [NATIVE, BNB_PP_USDT, BNB_FDUSD, BNB_USDT],
     routers: {
