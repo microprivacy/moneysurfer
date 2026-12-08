@@ -34,17 +34,17 @@ export const ASSETS_ROOT = process.env.MONEYSURFER_ASSETS ?? join(HOME_ROOT, 'as
  * chain's EIP-3770 short name, which the Safe Transaction Service and app
  * address it by. V1 is on Ethereum, Optimism and Arbitrum; V2 is on all five.
  *
- * BNB Chain has no `rpc`: none of its keyless RPCs serves eth_getLogs over
- * the blocks a sync reads. bsc-dataseed answers calls but not logs at all,
- * publicnode wants a token for anything old, the rest cap a range at 50-250
- * blocks, and NodeReal's chainlist key shares one quota with everyone using it.
- * Base has none either: mainnet.base.org rate-limits every eth_getLogs, and
+ * BNB Chain's is NodeReal's, with the key it publishes for chainlist: it
+ * serves logs from any block 50,000 at a time. Every other keyless one fails
+ * a sync: bsc-dataseed rate-limits eth_getLogs, publicnode wants a token for
+ * anything old, and the rest cap a range at 25-250 blocks.
+ * Base has none: mainnet.base.org rate-limits every eth_getLogs, and
  * Tenderly's gateway caps a range at 1,000 blocks without a key.
  */
 export const CHAINS: Record<number, { name: string; rpc?: string; safe: string }> = {
   1: { name: 'Ethereum', rpc: 'https://mainnet.gateway.tenderly.co', safe: 'eth' },
   10: { name: 'Optimism', rpc: 'https://optimism.gateway.tenderly.co', safe: 'oeth' },
-  56: { name: 'BNB', safe: 'bnb' },
+  56: { name: 'BNB', rpc: 'https://bsc-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3', safe: 'bnb' },
   8453: { name: 'Base', safe: 'base' },
   42161: { name: 'Arbitrum', rpc: 'https://arbitrum.gateway.tenderly.co', safe: 'arb1' },
 }

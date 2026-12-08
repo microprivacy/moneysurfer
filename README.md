@@ -10,7 +10,9 @@ moneysurfer [v1|v2] <command> ...
 
 - Full V1 and V2 support: V1 on Ethereum, Optimism and Arbitrum; V2 on Ethereum, Optimism, Base, Arbitrum and BNB Chain
 - One seed per protocol
-- Nothing is sent to the ASP; its set is read from the chain
+- V1: nothing is sent to the ASP
+- V2: every deposit tells the ASP its amount and secret, encrypted so only the ASP can read
+  it. privacypools.com does the same: it is how the ASP approves deposits
 - Withdraw via a relayer, yourself, or a Safe; ragequit if unapproved
 - Local prover in pure JS, everything simulated before sending
 - Sign with Frame, a private key or a keystore
