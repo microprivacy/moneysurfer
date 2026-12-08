@@ -143,7 +143,7 @@ export async function assertChain(net: RpcClient, chainId: number): Promise<void
  * The chains a command reads when no --chain names one, each with its RPC. A
  * custom RPC serves the chain it is on and the rest keep their defaults, so
  * `--rpc-url` at a wallet on Arbitrum still reads every chain. A chain left
- * with no RPC at all is skipped, and said so.
+ * with no RPC at all is skipped.
  */
 export async function everyChain(
   chains: number[],
@@ -167,16 +167,9 @@ export async function everyChain(
     throw new UsageError(`${custom} is on ${CHAINS[on] ? `${chainName(on)} (${on})` : chainName(on)}, none of ${known}`)
   }
   const found: { chainId: number; url: string }[] = []
-  const skipped: string[] = []
   for (const chainId of chains) {
     const url = chainId === on ? custom : fallback(chainId)
     if (url) found.push({ chainId, url })
-    else skipped.push(chainName(chainId))
-  }
-  if (skipped.length) {
-    process.stderr.write(
-      `skipping ${skipped.join(', ')}: no public RPC serves the logs a sync reads -- read one with --chain and --rpc-url\n`,
-    )
   }
   return found
 }
