@@ -1040,8 +1040,7 @@ export const HELP: string = `moneysurfer v2 -- Privacy Pools V2 from the command
   v2 status | trees                  the deployment, and both trees rebuilt from logs
 
   --chain CHAIN                      ethereum (default), optimism, base, arbitrum or bnb; each
-                                     chain has its own notes. bnb and base need --rpc-url:
-                                     no public RPC of theirs serves old logs
+                                     chain has its own notes; each has a default RPC
   --max-fee-percent N                on withdraw, refuse a relayer fee above N% (default 1);
                                      on deposit, how far over the wrapping quote you will go
                                      (default 0.0001, one part per million)

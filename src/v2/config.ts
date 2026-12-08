@@ -213,6 +213,7 @@ export const DEPLOYMENTS: Record<number, Deployment> = {
   8453: {
     deployedBlock: 52_595_825,
     native: 'ETH',
+    rpc: CHAINS[8453]!.rpc,
     tokens: [NATIVE, L2_PP_ETH, L2_PP_USDC, BASE_USDC, BASE_USDT],
     routers: l2Routers(BASE_USDC),
   },

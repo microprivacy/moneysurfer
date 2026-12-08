@@ -139,11 +139,13 @@ reverts on `NATIVE_MODE()` - the ERC-20 router build, like mainnet's ppUSDC and 
 The relayer's `/v1/details/evm/56` lists all four plus FDUSD, which the docs said it did
 not.
 
-**No keyless RPC serves its logs.** bsc-dataseed answers calls but no `eth_getLogs`;
-publicnode wants a token for anything not recent; 1rpc, 48.club and drpc cap a range at
-50, 250 and 100 blocks; NodeReal's chainlist key served 50,000-block ranges, then ran out
-of its shared quota partway through one sync. So `--chain bnb` asks for `--rpc-url` (or
-`MONEYSURFER_RPC`) rather than defaulting to something that fails halfway.
+**Its default RPC is NodeReal's chainlist key**, which serves `eth_getLogs` from any
+block 50,000 at a time -- enough for a sync, since the reader halves its span when a
+provider refuses one. No other keyless one works: bsc-dataseed answers calls but no
+`eth_getLogs`; publicnode wants a token for anything not recent; 1rpc, 48.club, drpc and
+blockrazor cap a range at 25-250 blocks. The key is shared, so a long sync can exhaust it
+partway and is worth re-running; `--rpc-url` (or `MONEYSURFER_RPC`) with a key of your own
+avoids that.
 
 **Note secrets are chain-scoped there.** A tokenId is not unique to a chain - both coins
 are `0xEeee...EEeE` - so without the chain in the derivation one seed's first ETH deposit
@@ -182,11 +184,12 @@ The routers are the same three addresses on every chain: ETH `0xc0FBB5D5...F766`
 WETH and `NATIVE_MODE()` is true, as on mainnet, so it takes the coin itself. The
 minimums, fees and relay caps are mainnet's.
 
-**Base has no keyless RPC for logs**, like BNB Chain: mainnet.base.org answers every
-`eth_getLogs` with "request limit reached", Tenderly's gateway caps a range at 1,000
-blocks, and publicnode, drpc, 1rpc and blastapi want a key or cap at 10-100 blocks. So
-`--chain base` asks for `--rpc-url`, and the Base trees have not been rebuilt here.
-Optimism and Arbitrum use the Tenderly gateways V1 already does.
+**Base reads through dRPC's keyed endpoint**, the key in `0xsyncroot/claim-zora`. It
+answers `eth_getLogs` for the whole history in one request (1,622 logs from block
+52,595,825 to the head when this was written) and held up over repeated runs.
+No keyless one works: mainnet.base.org rate-limits, blastapi caps a range at 10 blocks,
+1rpc at 50 and Tenderly at 1,000. Optimism and Arbitrum use the Tenderly gateways V1
+already does.
 
 ### The retired staging deployment, and what still rests on it
 

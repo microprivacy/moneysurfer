@@ -38,14 +38,17 @@ export const ASSETS_ROOT = process.env.MONEYSURFER_ASSETS ?? join(HOME_ROOT, 'as
  * serves logs from any block 50,000 at a time. Every other keyless one fails
  * a sync: bsc-dataseed rate-limits eth_getLogs, publicnode wants a token for
  * anything old, and the rest cap a range at 25-250 blocks.
- * Base has none: mainnet.base.org rate-limits every eth_getLogs, and
- * Tenderly's gateway caps a range at 1,000 blocks without a key.
+ * Base's is dRPC's, with the key in 0xsyncroot/claim-zora: it answers a
+ * full-history eth_getLogs in one request, and held up over repeated runs.
+ * Keyless Base endpoints are no use -- mainnet.base.org rate-limits, blastapi
+ * caps at 10 blocks and Tenderly at 1,000 -- and most keys in public repos are
+ * dead or on dRPC's free plan, which caps a range at 100.
  */
 export const CHAINS: Record<number, { name: string; rpc?: string; safe: string }> = {
   1: { name: 'Ethereum', rpc: 'https://mainnet.gateway.tenderly.co', safe: 'eth' },
   10: { name: 'Optimism', rpc: 'https://optimism.gateway.tenderly.co', safe: 'oeth' },
   56: { name: 'BNB', rpc: 'https://bsc-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3', safe: 'bnb' },
-  8453: { name: 'Base', safe: 'base' },
+  8453: { name: 'Base', rpc: 'https://lb.drpc.live/base/AsXxUELsPkqvm3U3i-T1JXAHux-uqT0R76jhFhW5UfFk', safe: 'base' },
   42161: { name: 'Arbitrum', rpc: 'https://arbitrum.gateway.tenderly.co', safe: 'arb1' },
 }
 
