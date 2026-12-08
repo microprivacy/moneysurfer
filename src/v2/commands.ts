@@ -241,8 +241,11 @@ async function poolsCmd() {
     const route = all.find(
       (x) => x.enabled && x.router && x.router.underlying.toLowerCase() === a.tokenId.toLowerCase(),
     )
+    // A disabled underlying is still what `deposit <its key>` spends: the router wraps it.
     const how = !a.enabled
-      ? `disabled${route ? ` -- deposit it as ${route.key}` : ''}`
+      ? route
+        ? `wrapped into ${route.key} on deposit`
+        : 'disabled'
       : a.router
         ? `${a.router.underlyingSymbol}, wrapped by ${a.router.address.slice(0, 10)}`
         : a.symbol
