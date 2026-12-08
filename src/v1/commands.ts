@@ -59,7 +59,7 @@ import {
   NATIVE,
   type Pool,
   parseChain,
-  registryChains,
+  readChains,
   rpcUrl,
   UsageError,
 } from './config.ts'
@@ -87,8 +87,8 @@ const hex = (b: Uint8Array) => `0x${bytesToHex(b)}`
 const shortLabel = (label: bigint) => `0x${label.toString(16).padStart(64, '0').slice(0, 8)}`
 const amountOf = (p: Pool, v: bigint) => `${formatUnits(v, p.decimals)} ${p.symbol}`
 
-async function connect(chainId: number): Promise<RpcClient> {
-  const net = rpc(rpcUrl(chainId))
+async function connect(chainId: number, url = rpcUrl(chainId)): Promise<RpcClient> {
+  const net = rpc(url)
   await assertChain(net, chainId)
   return net
 }
@@ -168,14 +168,12 @@ async function setup() {
 // ---------------------------------------------------------------------------
 // pools / balance
 // ---------------------------------------------------------------------------
-const chainsOf = (chain?: number) => (chain === undefined ? registryChains() : [chain])
-
 async function poolsCmd(chain?: number) {
   out(
     `${'CHAIN'.padEnd(10)} ${'POOL'.padEnd(8)} ${'ADDRESS'.padEnd(42)} ${'MINIMUM'.padStart(16)} ${'FEE'.padStart(6)} ${'NOTES'.padStart(7)}`,
   )
-  for (const chainId of chainsOf(chain)) {
-    const net = await connect(chainId)
+  for (const { chainId, url } of await readChains(chain)) {
+    const net = await connect(chainId, url)
     for (const p of await pools(net, chainId)) {
       const [cfg, size, dead] = await Promise.all([
         read(net, p.entrypoint, ENTRYPOINT.assetConfig, p.asset),
@@ -210,8 +208,8 @@ const statusOf = (a: Account, asp: AspSet) =>
 
 async function balance(chain?: number) {
   let found = 0
-  for (const chainId of chainsOf(chain)) {
-    const net = await connect(chainId)
+  for (const { chainId, url } of await readChains(chain)) {
+    const net = await connect(chainId, url)
     const ps = await pools(net, chainId)
     const [evs, scopes] = await Promise.all([
       syncPools(net, ps),
@@ -236,8 +234,8 @@ async function balance(chain?: number) {
 }
 
 async function syncCmd(chain?: number) {
-  for (const chainId of chainsOf(chain)) {
-    const net = await connect(chainId)
+  for (const { chainId, url } of await readChains(chain)) {
+    const net = await connect(chainId, url)
     await syncPools(net, await pools(net, chainId), log)
   }
 }
@@ -256,7 +254,7 @@ async function allow(net: RpcClient, signer: Signer, p: Pool, amount: bigint) {
     signer.send({ to: p.asset, data: ERC20.approve.encodeInput({ spender: p.entrypoint, value }) })
   // USDT, for one, refuses to change an allowance from one nonzero value to another.
   if (allowance > 0n) log(`reset the old allowance: ${await approve(0n)}`)
-  log(`approving the Entrypoint to take ${amountOf(p, amount)} -- a transaction of its own, before the deposit`)
+  log(`approving the Entrypoint to take ${amountOf(p, amount)}`)
   log(`approved: ${await approve(amount)}`)
 }
 
@@ -678,7 +676,7 @@ export const HELP: string = `moneysurfer v1 -- Privacy Pools V1 from the command
        --import                      ... or take one on stdin
        --from-wallet                 ... or derive v1.privacypools.com's from your wallet's signature
   pools                              every pool the Entrypoints registered: minimum deposit, fee, size
-  balance                            your accounts and what each holds
+  balance                            your accounts on every chain (or --chain), and what each holds
   sync                               pull every pool's events into the cache
   deposit <pool> <amount>            deposit from your wallet (a token is approved first, exactly)
   withdraw <pool> <amount|all> <to>  withdraw privately, through a relayer by default

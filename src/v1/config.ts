@@ -5,6 +5,7 @@
 
 import { readFileSync } from 'node:fs'
 import { ASSETS_ROOT, CHAINS, chainName, HOME_ROOT, rpcOverrideUrl, UsageError } from '../shared/config.ts'
+import { everyChain } from '../shared/rpc.ts'
 import ENTRYPOINTS from './entrypoints.json' with { type: 'json' }
 
 // The chain table, Safe service, wallet port and --rpc-url state are shared
@@ -99,6 +100,12 @@ function registry(): Record<string, Omit<Entrypoint, 'chainId'>> {
 }
 
 export const registryChains = () => Object.keys(registry()).map(Number)
+
+/** The chains a command reads, each with its RPC: --chain's alone, else every one V1 is on. */
+export async function readChains(chain?: number): Promise<{ chainId: number; url: string }[]> {
+  if (chain !== undefined) return [{ chainId: chain, url: rpcUrl(chain) }]
+  return everyChain(registryChains(), rpcOverrideUrl(), (id) => CHAINS[id]?.rpc)
+}
 
 export function entrypoint(chainId: number): Entrypoint {
   const e = registry()[chainId]
