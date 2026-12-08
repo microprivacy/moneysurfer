@@ -134,6 +134,32 @@ const BNB_USDT = '0x55d398326f99059fF775485246999027B3197955'
 const BNB_FDUSD = '0xc5f0f7b66764F6ec8C8Dff7BA683102295E16409'
 
 /**
+ * The yield tokens and their routers are one deterministic deployment on
+ * Optimism, Base and Arbitrum; only the underlyings differ. The ETH router
+ * takes the coin and wraps it, as on mainnet. Base has no ppUSDT: its USDT
+ * goes in directly.
+ */
+const L2_PP_ETH = '0x319aBEE703b5f6c3dB9c2f126475ef49B20Fdd49'
+const L2_PP_USDC = '0x4a5B11c3898367664D94B43bE1DcEA163BB1D094'
+const L2_PP_USDT = '0xFe4DcdDD59027384462207c2b9101F9CDcd58a3C'
+const L2_ETH_ROUTER = '0xc0FBB5D5936a6f089C1B30Ff0Fd0BEAd27b9F766'
+const L2_USDC_ROUTER = '0xaaE55aFcF94c1604C5713CD19510c5140e8Afa0e'
+const L2_USDT_ROUTER = '0x19918499f1d06162A18B208cA4c97032A828dF0a'
+
+const l2Routers = (usdc: string, usdt?: string): Record<string, Router> => ({
+  [L2_PP_ETH.toLowerCase()]: { address: L2_ETH_ROUTER, underlying: NATIVE, native: true },
+  [L2_PP_USDC.toLowerCase()]: { address: L2_USDC_ROUTER, underlying: usdc, native: false },
+  ...(usdt && { [L2_PP_USDT.toLowerCase()]: { address: L2_USDT_ROUTER, underlying: usdt, native: false } }),
+})
+
+const OP_USDC = '0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85'
+const OP_USDT = '0x94b008aA00579c1307B0EF2c499aD98a8ce58e58'
+const BASE_USDC = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
+const BASE_USDT = '0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2'
+const ARB_USDC = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831'
+const ARB_USDT0 = '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9'
+
+/**
  * The chains this client serves. Citrea (4114) runs the same contracts, but
  * its ASP has never published a root, so nothing deposited there can be spent
  * privately -- only ragequit -- and it is left out until that changes.
@@ -174,6 +200,26 @@ export const DEPLOYMENTS: Record<number, Deployment> = {
         native: false,
       },
     },
+  },
+  10: {
+    deployedBlock: 158_189_808,
+    native: 'ETH',
+    rpc: CHAINS[10]!.rpc,
+    tokens: [NATIVE, L2_PP_ETH, L2_PP_USDC, L2_PP_USDT, OP_USDC, OP_USDT],
+    routers: l2Routers(OP_USDC, OP_USDT),
+  },
+  8453: {
+    deployedBlock: 52_595_825,
+    native: 'ETH',
+    tokens: [NATIVE, L2_PP_ETH, L2_PP_USDC, BASE_USDC, BASE_USDT],
+    routers: l2Routers(BASE_USDC),
+  },
+  42161: {
+    deployedBlock: 514_746_410,
+    native: 'ETH',
+    rpc: CHAINS[42161]!.rpc,
+    tokens: [NATIVE, L2_PP_ETH, L2_PP_USDC, L2_PP_USDT, ARB_USDC, ARB_USDT0],
+    routers: l2Routers(ARB_USDC, ARB_USDT0),
   },
 }
 

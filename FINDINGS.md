@@ -7,7 +7,8 @@ third pass 2026-09-22/23 **closed the ASP ciphertext gap** and added the product
 deployment; fourth pass 2026-09-23 turned the proving harness into a client, and
 **closed the key-derivation, transact-routing and share-wrapping gaps**; fifth pass
 2026-11-19, after the public launch, **recovered the relayer protocol** and added BNB
-Chain - see [Corrections](#corrections-to-the-earlier-passes).
+Chain - see [Corrections](#corrections-to-the-earlier-passes); sixth pass 2026-12-08 added
+Optimism, Base and Arbitrum.
 
 **How to read this**: a claim is either *verified* (there is a reproducible check, named
 here) or listed under [Gaps](#gaps-what-is-still-unverified). Nothing in between.
@@ -152,6 +153,40 @@ in public. Mainnet keeps the info string it always had; see
 
 Citrea (4114) runs the same contracts too, but its ASP has never published a root, so a
 deposit there can only be ragequit. It is left out until that changes.
+
+## Optimism (10), Base (8453) and Arbitrum (42161), added 2026-12-08
+
+The same deterministic deployment again, served by the same ASP, relayer and Relay. The
+relayer's `/v1/details/evm/{10,8453,42161}` list the yield tokens and routers; each was then
+read back off the chain, not taken from it. `v2 status` finds every verifier built from the
+pinned keys on all three, and the ASP has published a root on each.
+
+| | Optimism | Base | Arbitrum |
+|---|---|---|---|
+| first block with code | 158,189,808 | 52,595,825 | 514,746,410 |
+| ETH | enabled | enabled | enabled |
+| ppETH `0x319aBEE7...dd49` | enabled | enabled | enabled |
+| ppUSDC `0x4a5B11c3...D094` | enabled | enabled | enabled |
+| ppUSDT `0xFe4DcdDD...8a3C` | enabled | no code | enabled, over USD₮0 |
+| USDC | disabled | disabled | disabled |
+| USDT | disabled | `0xfde4C96c...9bb2` enabled directly | USD₮0 disabled |
+
+The first block is the Keystore's, bisected as before. The AccessRouter has code a few
+blocks earlier on each chain, but it is earlier on mainnet too and emits nothing a sync
+reads. `v2 trees` on Optimism and Arbitrum rebuilds all three trees from that block and
+each root is one the contracts know.
+
+The routers are the same three addresses on every chain: ETH `0xc0FBB5D5...F766`, USDC
+`0xaaE55aFc...Afa0e`, USDT `0x19918499...dF0a`. Each answers `VAULT()`, `UNDERLYING()`,
+`ENTRYPOINT()` and `ZAP()` as configured. The ETH router's `UNDERLYING()` is the chain's
+WETH and `NATIVE_MODE()` is true, as on mainnet, so it takes the coin itself. The
+minimums, fees and relay caps are mainnet's.
+
+**Base has no keyless RPC for logs**, like BNB Chain: mainnet.base.org answers every
+`eth_getLogs` with "request limit reached", Tenderly's gateway caps a range at 1,000
+blocks, and publicnode, drpc, 1rpc and blastapi want a key or cap at 10-100 blocks. So
+`--chain base` asks for `--rpc-url`, and the Base trees have not been rebuilt here.
+Optimism and Arbitrum use the Tenderly gateways V1 already does.
 
 ### The retired staging deployment, and what still rests on it
 

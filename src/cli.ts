@@ -64,7 +64,7 @@ ${SHARED}`
 /**
  * Flags a protocol has no use for. Refusing one is better than ignoring it.
  * `--chain` is not among them: each protocol checks it against the chains it
- * is deployed on, so `v2 --chain optimism` is refused there, by name.
+ * is deployed on, so `v1 --chain base` is refused there, by name.
  */
 const REJECTS: Record<'v1' | 'v2', { flag: keyof Flags; why: string }[]> = {
   v1: [{ flag: 'owner', why: 'a V1 note has no owner address; the seed alone spends it' }],
