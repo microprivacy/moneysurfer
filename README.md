@@ -8,7 +8,7 @@ moneysurfer [v1|v2] <command> ...
 
 ## Features
 
-- Full V1 and V2 support: V1 on Ethereum, Optimism and Arbitrum; V2 on Ethereum and BNB Chain
+- Full V1 and V2 support: V1 on Ethereum, Optimism and Arbitrum; V2 on Ethereum, Optimism, Base, Arbitrum and BNB Chain
 - One seed per protocol
 - Nothing is sent to the ASP; its set is read from the chain
 - Withdraw via a relayer, yourself, or a Safe; ragequit if unapproved
@@ -61,8 +61,9 @@ moneysurfer v2 deposit usdc 10.02
 moneysurfer v2 withdraw ppusdc 5 0xRecipient
 ```
 
-`--chain bnb` uses BNB Chain, with a seed's notes kept apart from its mainnet ones. It needs
-`--rpc-url`: no public BNB Chain RPC serves the logs a sync reads.
+`--chain optimism`, `base`, `arbitrum` or `bnb` uses that chain, with a seed's notes kept
+apart from its mainnet ones. Base and BNB Chain need `--rpc-url`: no public RPC of theirs
+serves the logs a sync reads.
 
 Run `moneysurfer help` for all commands and options.
 
