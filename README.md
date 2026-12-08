@@ -63,7 +63,8 @@ moneysurfer v2 withdraw ppusdc 5 0xRecipient
 
 `--chain optimism`, `base`, `arbitrum` or `bnb` uses that chain, with a seed's notes kept
 apart from its mainnet ones. Base and BNB Chain need `--rpc-url`: no public RPC of theirs
-serves the logs a sync reads.
+serves the logs a sync reads, so `v2 balance` skips them unless one is named. Like V1's, it
+reads every other chain when no `--chain` is given, and an `--rpc-url` serves the chain it is on.
 
 Run `moneysurfer help` for all commands and options.
 

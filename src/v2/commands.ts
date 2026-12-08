@@ -30,7 +30,7 @@ import { formatUnits, parseUnits } from 'micro-eth-signer/utils.js'
 import { type Common, checksummed, type Flags } from '../shared/flags.ts'
 import { assertChain, read, rpc } from '../shared/rpc.ts'
 import { batch, nextNonce, prepareSafeTx, proposeSafeTx, queuedWith, type SafeCall, safeQueue } from '../shared/safe.ts'
-import { makeSigner, type Signer } from '../shared/signer.ts'
+import { makeSigner, type Signer, signerAddress } from '../shared/signer.ts'
 import { type Account, recover, spendable } from './account.ts'
 import { builtFrom, current, fetchArtifact, have, pinned, verificationKey } from './artifacts.ts'
 import {
@@ -64,6 +64,7 @@ import {
   parseChain,
   RELAY_ADDR,
   RELAYERS,
+  readChains,
   rpcUrl,
   setChain,
   transactCircuit,
@@ -258,17 +259,35 @@ async function poolsCmd() {
   out('a 10 ppUSDC minimum costs a little over 10 USDC, because a share is worth more than a dollar.')
 }
 
-async function balance(c: Common) {
-  const net = await connect()
-  const { keys, root, owner } = await account(net, c)
+/** Every chain's notes, as V1's `balance` does, unless --chain names one. */
+async function balance(c: Common, chain?: number) {
+  const root = rootSecret()
+  const keys = deriveKeys(root)
+  const chains = await readChains(chain)
+  // Resolved once, and without asking a wallet to switch: the address is the same on every chain.
+  const owner = checksummed(c.safe ?? c.sig.from ?? (await signerAddress(c.sig)))
+  let found = false
+  for (const { chainId: id, url } of chains) {
+    setChain(id)
+    const net = rpc(url)
+    await assertChain(net, id)
+    if (await chainBalance(net, keys, root, owner, !found)) found = true
+  }
+  if (!found) log(`no notes found for this seed at ${owner}`)
+}
+
+/** One chain's part of `balance`; false when the seed has no notes there. */
+async function chainBalance(net: RpcClient, keys: Keys, root: Uint8Array, owner: string, first: boolean) {
   const all = await readAssets(net)
   const ev = await sync(net, log)
   const { accounts } = recover(keys, root, owner, [...new Set(all.map((a) => a.tokenId))], ev, chainId())
-  if (!accounts.length) return log(`no notes found for this seed at ${owner}`)
+  if (!accounts.length) return false
 
   const asp = await aspSet(net, log)
-  const registered = (await read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner)) !== 0n
-  out(`${owner}${registered ? '' : '   NOT REGISTERED -- `moneysurfer v2 register` before spending'}`)
+  const chain = chainName(chainId())
+  if (first) out(owner)
+  if ((await read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner)) === 0n)
+    out(`${chain} NOT REGISTERED -- \`moneysurfer v2 register --chain ${chain.toLowerCase()}\` before spending`)
   const byToken = new Map<string, Account[]>()
   for (const a of accounts) {
     const k = a.tokenId.toLowerCase()
@@ -276,7 +295,7 @@ async function balance(c: Common) {
   }
   for (const [tokenId, list] of byToken) {
     const asset = all.find((x) => x.tokenId.toLowerCase() === tokenId)!
-    out(asset.key)
+    out(`${chain} ${asset.key}`)
     out(`  ${'#'.padEnd(4)} ${'DEPOSITED'.padStart(24)} ${'BALANCE'.padStart(24)}  ${'STATUS'.padEnd(17)} LABEL`)
     for (const a of list) {
       const spent = await read(
@@ -302,6 +321,7 @@ async function balance(c: Common) {
       if (a.lost) log(`  #${Number(a.index) + 1}: ${a.lost}`)
     }
   }
+  return true
 }
 
 async function syncCmd() {
@@ -381,7 +401,7 @@ async function allow(net: RpcClient, signer: Signer, token: string, spender: str
   if (allowance >= amount) return
   const approve = (value: bigint) => signer.send({ to: token, data: ERC20.approve.encodeInput({ spender, value }) })
   if (allowance > 0n) log(`reset the old allowance: ${await approve(0n)}`)
-  log(`approving ${spender} to take ${what} -- a transaction of its own, before the deposit`)
+  log(`approving ${spender} to take ${what}`)
   log(`approved: ${await approve(amount)}`)
 }
 
@@ -1006,7 +1026,7 @@ export const HELP: string = `moneysurfer v2 -- Privacy Pools V2 from the command
        --from-wallet                 ... or derive privacypools.com's from your wallet
   v2 register                        put this address in the Keystore -- required before spending
   v2 pools                           every asset the Entrypoint takes: minimum, fee, notes
-  v2 balance                         your notes and what each holds
+  v2 balance                         your notes on every chain (or --chain), and what each holds
   v2 sync                            pull the pool, keystore and ASP events into the cache
   v2 deposit <asset> <amount>        deposit from your wallet (a token is approved first, exactly)
   v2 withdraw <asset> <amount|all> <to>   spend privately, through a relayer that pays the gas;
@@ -1052,13 +1072,14 @@ export const COMMANDS = [
 ] as const
 
 export async function run(cmd: string, rest: string[], v: Flags, c: Common): Promise<void> {
-  if (v.chain !== undefined) setChain(parseChain(v.chain))
+  const chain = v.chain === undefined ? undefined : parseChain(v.chain)
+  if (chain !== undefined) setChain(chain)
   const commands: Record<string, () => unknown> = {
     setup: () => setup(rest),
     init: () => init({ import: v.import, fromWallet: v['from-wallet'], sig: c.sig }),
     register: () => register(c),
     pools: () => poolsCmd(),
-    balance: () => balance(c),
+    balance: () => balance(c, chain),
     sync: () => syncCmd(),
     deposit: () => deposit(rest[0], rest[1], c),
     withdraw: () => withdraw(rest[0], rest[1], rest[2], v, c),

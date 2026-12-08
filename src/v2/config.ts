@@ -5,6 +5,7 @@
 
 import { join } from 'node:path'
 import { ASSETS_ROOT, CHAINS, chainName, HOME_ROOT, rpcOverrideUrl, UsageError } from '../shared/config.ts'
+import { everyChain } from '../shared/rpc.ts'
 import CIRCUIT_ARTIFACTS from './circuit-artifacts.json' with { type: 'json' }
 
 // Chains, the Safe service, the wallet port and --rpc-url are shared with V1.
@@ -246,14 +247,22 @@ export const STATE_DEPTH = 22
 export const KEYSTORE_DEPTH = 18
 export const ASP_DEPTH = 18
 
+const customUrl = () => rpcOverrideUrl() ?? process.env.MONEYSURFER_RPC
+
 /** --rpc-url if given, else MONEYSURFER_RPC, else the chain's public default. */
 export function rpcUrl(): string {
-  const url = rpcOverrideUrl() ?? process.env.MONEYSURFER_RPC ?? deployment().rpc
+  const url = customUrl() ?? deployment().rpc
   if (url) return url
   throw new UsageError(
     `no public RPC on ${chainName(selected)} serves the logs a sync reads -- pass --rpc-url, or set\n` +
       '  MONEYSURFER_RPC, to a provider of your own (Alchemy, QuickNode, NodeReal with a key, ...)',
   )
+}
+
+/** The chains a command reads, each with its RPC: --chain's alone, else every one V2 is on. */
+export async function readChains(chain?: number): Promise<{ chainId: number; url: string }[]> {
+  if (chain !== undefined) return [{ chainId: chain, url: rpcUrl() }]
+  return everyChain(Object.keys(DEPLOYMENTS).map(Number), customUrl(), (id) => DEPLOYMENTS[id]!.rpc)
 }
 
 /**

@@ -11,7 +11,7 @@
 import { STATUS_CODES } from 'node:http'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { isTransientRpcError, RpcClient, withRetry } from 'micro-eth-signer/net.js'
-import { chainName, UsageError } from './config.ts'
+import { CHAINS, chainName, UsageError } from './config.ts'
 
 export { isTransientRpcError }
 
@@ -137,6 +137,48 @@ export async function assertChain(net: RpcClient, chainId: number): Promise<void
   if (got !== chainId) {
     throw new UsageError(`${urlOf(net)} is on ${chainName(got)} (${got}), not ${chainName(chainId)} -- use its RPC`)
   }
+}
+
+/**
+ * The chains a command reads when no --chain names one, each with its RPC. A
+ * custom RPC serves the chain it is on and the rest keep their defaults, so
+ * `--rpc-url` at a wallet on Arbitrum still reads every chain. A chain left
+ * with no RPC at all is skipped, and said so.
+ */
+export async function everyChain(
+  chains: number[],
+  custom: string | undefined,
+  fallback: (chainId: number) => string | undefined,
+): Promise<{ chainId: number; url: string }[]> {
+  const on =
+    custom === undefined
+      ? undefined
+      : Number(
+          await rpc(custom, { retry: false })
+            .chainId()
+            .catch((e: Error) => {
+              throw new UsageError(
+                `nothing answers at ${custom} (${(e.cause as { code?: string })?.code ?? e.message})`,
+              )
+            }),
+        )
+  if (on !== undefined && !chains.includes(on)) {
+    const known = chains.map((id) => `${chainName(id)} (${id})`).join(', ')
+    throw new UsageError(`${custom} is on ${CHAINS[on] ? `${chainName(on)} (${on})` : chainName(on)}, none of ${known}`)
+  }
+  const found: { chainId: number; url: string }[] = []
+  const skipped: string[] = []
+  for (const chainId of chains) {
+    const url = chainId === on ? custom : fallback(chainId)
+    if (url) found.push({ chainId, url })
+    else skipped.push(chainName(chainId))
+  }
+  if (skipped.length) {
+    process.stderr.write(
+      `skipping ${skipped.join(', ')}: no public RPC serves the logs a sync reads -- read one with --chain and --rpc-url\n`,
+    )
+  }
+  return found
 }
 
 type ViewMethod<A, R> = { encodeInput: (args: A) => Uint8Array; decodeOutput: (b: Uint8Array) => R }

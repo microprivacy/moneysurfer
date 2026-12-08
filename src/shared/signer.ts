@@ -27,7 +27,7 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import { addr, signTyped as signTypedWithKey, Transaction } from 'micro-eth-signer'
 import { privFromLegacyKeystore } from 'micro-eth-signer/keystore.js'
 import type { RpcClient } from 'micro-eth-signer/net.js'
-import { chainName, customRpc, FRAME_RPC, UsageError } from './config.ts'
+import { chainName, customRpc, FRAME_RPC, rpcOverrideUrl, UsageError } from './config.ts'
 import { rpc, urlOf } from './rpc.ts'
 
 export type Call = { to: string; value?: bigint; data?: Uint8Array }
@@ -58,20 +58,35 @@ const hexData = (d?: Uint8Array) => (d ? `0x${bytesToHex(d)}` : '0x')
  * the command's RPC, on `chainId`.
  */
 export async function makeSigner(net: RpcClient, chainId: number, o: SignerOpts): Promise<Signer> {
-  const pk = o.privateKey ?? process.env.MONEYSURFER_PRIVATE_KEY
-  if (pk) return localSigner(net, pk.startsWith('0x') ? pk : `0x${pk}`)
-  if (o.account || o.keystore) {
-    const file = o.keystore ?? join(homedir(), '.foundry/keystores', o.account!)
-    const keystore = JSON.parse(readFileSync(file, 'utf8'))
-    try {
-      // nonStrict: accept keystores whose JSON keys vary in case, as some tools write them
-      return localSigner(net, await privFromLegacyKeystore(keystore, await password(file), true))
-    } catch (e) {
-      if (e instanceof UsageError) throw e
-      throw new UsageError(`cannot decrypt ${file}: ${(e as Error).message}`)
-    }
-  }
+  const key = await localKey(o)
+  if (key) return localSigner(net, key)
   return walletSigner(customRpc() ? net : rpc(FRAME_RPC, { retry: false }), net, chainId, o.from)
+}
+
+/**
+ * The signer's address, for a command that only reads. A wallet is asked for
+ * its account but never to switch chains: the address is the same on all.
+ */
+export async function signerAddress(o: SignerOpts): Promise<string> {
+  const key = await localKey(o)
+  if (key) return addr.fromPrivateKey(key)
+  return walletAccount(rpc(rpcOverrideUrl() ?? FRAME_RPC, { retry: false }), o.from)
+}
+
+/** The key from --private-key, MONEYSURFER_PRIVATE_KEY or a keystore; none means a wallet signs. */
+async function localKey(o: SignerOpts): Promise<string | Uint8Array | undefined> {
+  const pk = o.privateKey ?? process.env.MONEYSURFER_PRIVATE_KEY
+  if (pk) return pk.startsWith('0x') ? pk : `0x${pk}`
+  if (!o.account && !o.keystore) return undefined
+  const file = o.keystore ?? join(homedir(), '.foundry/keystores', o.account!)
+  const keystore = JSON.parse(readFileSync(file, 'utf8'))
+  try {
+    // nonStrict: accept keystores whose JSON keys vary in case, as some tools write them
+    return await privFromLegacyKeystore(keystore, await password(file), true)
+  } catch (e) {
+    if (e instanceof UsageError) throw e
+    throw new UsageError(`cannot decrypt ${file}: ${(e as Error).message}`)
+  }
 }
 
 /** Long enough for a congested block or two; past this the tx was likely dropped or replaced. */
@@ -146,27 +161,9 @@ async function walletSigner(wallet: RpcClient, net: RpcClient, chainId: number, 
     await onChain()
   } catch (e) {
     if (e instanceof UsageError) throw e
-    const why = (e as { cause?: { code?: string } }).cause?.code ?? (e as Error).message
-    throw new UsageError(
-      `no key given, and no wallet answers at ${urlOf(wallet)} (${why}).\n` +
-        '  start Frame, point --rpc-url at another wallet, or pass --private-key / --account / --keystore',
-    )
+    throw noWallet(wallet, e)
   }
-  let accounts: string[] = []
-  try {
-    accounts = ((await wallet.call('eth_accounts')) as string[]).map((a) => a.toLowerCase())
-  } catch {
-    // a plain node may not implement eth_accounts at all
-  }
-  const picked = from ?? accounts[0]
-  // A wallet may list no accounts until it prompts, so --from is trusted.
-  if (!picked) {
-    throw new UsageError(`no key given, and ${urlOf(wallet)} lists no accounts to sign with -- pass --from, or a key`)
-  }
-  if (from && accounts.length && !accounts.includes(from.toLowerCase())) {
-    throw new UsageError(`${urlOf(wallet)} does not hold ${from}; it has ${accounts.join(', ')}`)
-  }
-  const address = addr.addChecksum(picked)
+  const address = await walletAccount(wallet, from)
   return {
     address,
     async send({ to, value = 0n, data }) {
@@ -187,6 +184,33 @@ async function walletSigner(wallet: RpcClient, net: RpcClient, chainId: number, 
       return (await wallet.call('eth_signTypedData_v4', address, json)) as string
     },
   }
+}
+
+const noWallet = (wallet: RpcClient, e: unknown) =>
+  new UsageError(
+    `no key given, and no wallet answers at ${urlOf(wallet)} (${(e as { cause?: { code?: string } }).cause?.code ?? (e as Error).message}).\n` +
+      '  start Frame, point --rpc-url at another wallet, or pass --private-key / --account / --keystore',
+  )
+
+/** `from`, checked against what the wallet holds, else the wallet's first account. */
+async function walletAccount(wallet: RpcClient, from?: string): Promise<string> {
+  let accounts: string[] = []
+  try {
+    accounts = ((await wallet.call('eth_accounts')) as string[]).map((a) => a.toLowerCase())
+  } catch (e) {
+    // A plain node may not implement eth_accounts at all, and says so with a
+    // JSON-RPC error code. Anything else means nothing answered.
+    if (typeof (e as { code?: unknown }).code !== 'number') throw noWallet(wallet, e)
+  }
+  const picked = from ?? accounts[0]
+  // A wallet may list no accounts until it prompts, so --from is trusted.
+  if (!picked) {
+    throw new UsageError(`no key given, and ${urlOf(wallet)} lists no accounts to sign with -- pass --from, or a key`)
+  }
+  if (from && accounts.length && !accounts.includes(from.toLowerCase())) {
+    throw new UsageError(`${urlOf(wallet)} does not hold ${from}; it has ${accounts.join(', ')}`)
+  }
+  return addr.addChecksum(picked)
 }
 
 /** MONEYSURFER_KEYSTORE_PASSWORD, else a no-echo prompt on /dev/tty (stdin may be carrying the mnemonic). */
