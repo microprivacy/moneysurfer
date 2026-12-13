@@ -16,13 +16,14 @@ import { test } from 'node:test'
 import { x25519 } from '@noble/curves/ed25519.js'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { Decoder } from 'micro-eth-signer/abi.js'
+import { RLP } from 'micro-eth-signer/core/rlp.js'
 import { batch } from '../src/shared/safe.ts'
 import { have } from '../src/v2/artifacts.ts'
-import { decodeOpening, KEY_BYTES } from '../src/v2/asp.ts'
+import { decodeOpening, KEY_BYTES, unseal } from '../src/v2/asp.ts'
 import { ENTRYPOINT, ENTRYPOINT_ABI } from '../src/v2/chain.ts'
 import { NATIVE } from '../src/v2/config.ts'
 import { depositContext, generateSecret, noteAddressHash } from '../src/v2/crypto.ts'
-import { buildDeposit, msgValue, NO_NOTE, queuedDeposits } from '../src/v2/deposit.ts'
+import { buildDeposit, msgValue, NO_NOTE, queuedDeposits, selfNote } from '../src/v2/deposit.ts'
 import { ROUTER } from '../src/v2/zap.ts'
 
 type Vectors = {
@@ -153,4 +154,28 @@ test('a deposit waiting in a Safe queue is read back off its proof, batched or n
   const want = { commitment: 0xc0ffeen, value: 12_345n }
   assert.deepEqual(queuedDeposits(q, PP_USDC), [want, want])
   assert.deepEqual(queuedDeposits(q, NATIVE), [])
+})
+
+const PP_ETH = '0x66051920D25af4E3596A8a46309F4D045F9D83B7'
+
+test('a self note opens with the viewing key to the RLP the SDK writes, at the 196 bytes a transact note has', () => {
+  const viewing = x25519.keygen()
+  const n = { noteSecret: generateSecret(), value: 1_091_868_775_187_136n, tokenId: PP_ETH, label: generateSecret() }
+  const a = selfNote(viewing.publicKey, n)
+  const b = selfNote(viewing.publicKey, n)
+  assert.equal(a.ciphertext.length, 196)
+  assert.notEqual(a.hint, b.hint)
+  assert.notEqual(bytesToHex(a.ciphertext), bytesToHex(b.ciphertext))
+  const fields = RLP.decode(unseal(a.ciphertext, viewing.secretKey)) as Uint8Array[]
+  assert.deepEqual(
+    fields.map((f) => bytesToHex(f)),
+    [
+      '02',
+      '01',
+      n.noteSecret.toString(16).padStart(64, '0'),
+      n.value.toString(16).padStart(64, '0'),
+      PP_ETH.slice(2).toLowerCase(),
+      n.label.toString(16).padStart(64, '0'),
+    ],
+  )
 })

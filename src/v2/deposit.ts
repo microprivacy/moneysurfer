@@ -13,9 +13,11 @@
  * charges the asset's `vettingFeeBPS` on top of the deposited value, and it
  * forwards the third argument to the ASPRegistry untouched.
  */
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
+import { numberToBytesBE } from '@noble/curves/utils.js'
+import { bytesToHex, hexToBytes, randomBytes } from '@noble/hashes/utils.js'
+import { RLP } from 'micro-eth-signer/core/rlp.js'
 import type { SafeQueue } from '../shared/safe.ts'
-import { encodeOpening } from './asp.ts'
+import { encodeOpening, seal } from './asp.ts'
 import { ENTRYPOINT } from './chain.ts'
 import { ASP_PUBLIC_KEY, ENTRYPOINT_ADDR, isNative, NATIVE, UsageError } from './config.ts'
 import { commitment, depositContext, label as labelOf, noteAddressHash, precommitment } from './crypto.ts'
@@ -28,11 +30,31 @@ export type NoteData = { hint: string; ciphertext: Uint8Array }
 /**
  * What a deposit that tells nobody anything carries. The pool takes it: the
  * Note event is how a *recipient* finds a note they did not create, and a
- * depositor who keeps their own note secret needs no such event. Encrypting a
- * real note payload needs the recipient's viewing key and the note ciphertext
- * format, which is still unrecovered -- see FINDINGS.md.
+ * depositor who keeps their own note secret needs no such event.
  */
 export const NO_NOTE: NoteData = { hint: `0x${'00'.repeat(32)}`, ciphertext: new Uint8Array(0) }
+
+/**
+ * A note sealed to its owner's own viewing key, as the SDK publishes every
+ * change note: `RLP([0x02, 0x01, noteSecret, value, tokenId, label])` in the
+ * same sealed box as the ASP opening, under a random hint. The pool would take
+ * NO_NOTE here too, but the relayer refuses empty note data. `value` is padded
+ * to 32 bytes, as the SDK's transact path pads it.
+ */
+export function selfNote(
+  viewingPublicKey: Uint8Array,
+  n: { noteSecret: bigint; value: bigint; tokenId: string; label: bigint },
+): NoteData {
+  const payload = RLP.encode([
+    Uint8Array.of(2),
+    Uint8Array.of(1),
+    numberToBytesBE(n.noteSecret, 32),
+    numberToBytesBE(n.value, 32),
+    hexToBytes(n.tokenId.slice(2)),
+    numberToBytesBE(n.label, 32),
+  ])
+  return { hint: `0x${bytesToHex(randomBytes(32))}`, ciphertext: seal(payload, viewingPublicKey) }
+}
 
 export type DepositParams = {
   owner: string

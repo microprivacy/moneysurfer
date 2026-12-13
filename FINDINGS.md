@@ -594,7 +594,7 @@ ciphertext into `ephemeralPubKey` (32 bytes) and `encryptedPayload`, so the
 
 ### The Note ciphertext, from the same bundle
 
-Not implemented here, but no longer unknown, and it checks out against every
+Sealed here only for a withdrawal's change note (`selfNote`), never read, and it checks out against every
 Note event on staging. `encryptAndWrap` is the **same sealed box** as the ASP
 opening — ephemeral X25519, ECDH to the recipient's viewing public key,
 sha256 to an XChaCha20-Poly1305 key, `managedNonce`, concatenated after the
@@ -1007,9 +1007,10 @@ Ordered by how much they would cost someone who trusted this client.
 3. **No relayed withdrawal has been sent.** The routes and bodies are the SDK's own, and
    a committed quote from the production relayer passes every check this client makes,
    but `/v1/relay/.../withdrawal` has never been called with a real proof - that needs a
-   funded, approved note. The open question is whether the relayer takes a change note's
-   `noteData` with empty `data`, as this client sends it; the SDK's own `EMPTY_NOTE_DATA`
-   is exactly that, which is encouraging.
+   funded, approved note. It does **not** take a change note with empty `data`: that
+   answers `400 {"noteData.0.data":"Invalid"}` even though the relay simulates green. The
+   SDK's `buildNotesData` seals every change note to the owner's own viewing key, and
+   `withdraw` now does the same (`selfNote`); a relay carrying one has not yet been sent.
 4. **No `transact` has been executed or simulated with a real note.** The witness layout
    and the public-signal grouping are proven against the deployed verifiers
    (`transact_1x1/1x2/2x1`), and `transactParams.data` is confirmed against real

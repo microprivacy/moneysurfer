@@ -53,6 +53,18 @@ const DEPOSIT_PROOF = {
   ],
 } as const
 
+/** The same struct as the transact circuit sizes it: one sub-array per bullet. */
+const TRANSACT_PROOF = {
+  name: 'proof',
+  type: 'tuple',
+  components: [
+    { name: 'pA', type: 'uint256[2]' },
+    { name: 'pB', type: 'uint256[2][2]' },
+    { name: 'pC', type: 'uint256[2]' },
+    { name: 'pubSignals', type: 'uint256[][]' },
+  ],
+} as const
+
 const NOTE_DATA = {
   name: 'noteData',
   type: 'tuple',
@@ -89,6 +101,29 @@ export const ROUTER_ABI = [
     stateMutability: 'view',
     inputs: [u256('value')],
     outputs: [u256('underlyingNeeded'), u256('total')],
+  },
+  {
+    // 0x23b370bb -- PoolVault.transact's arguments plus a floor. The proof names
+    // the router as the processooor; the pool pays it `amountOut` shares, and it
+    // redeems them through the zap and pays the routing's recipient and fee in
+    // the underlying -- unwrapped to the coin itself on the ETH router
+    type: 'function',
+    name: 'withdrawToUnderlying',
+    stateMutability: 'payable',
+    inputs: [
+      TRANSACT_PROOF,
+      {
+        name: 'transactParams',
+        type: 'tuple',
+        components: [
+          { name: 'processooor', type: 'address' },
+          { name: 'data', type: 'bytes' },
+        ],
+      },
+      { ...NOTE_DATA, name: 'notes', type: 'tuple[]' },
+      u256('minUnderlyingOut'),
+    ],
+    outputs: [u256('toRecipient'), u256('fee')],
   },
   {
     type: 'function',
@@ -172,6 +207,19 @@ export async function quote(net: RpcClient, router: string, value: bigint, ppm?:
     underlyingNeeded: q.underlyingNeeded,
     maxUnderlyingIn: withHeadroom(q.underlyingNeeded, ppm),
   }
+}
+
+/** How far under `quoteWithdraw` a redemption may land: the SDK's default slippage, 1%. */
+export const REDEEM_SLIPPAGE_BPS = 100n
+
+/** What redeeming `shares` pays right now, and the `minUnderlyingOut` the SDK would put under it. */
+export async function redeemQuote(
+  net: RpcClient,
+  router: string,
+  shares: bigint,
+): Promise<{ underlyingOut: bigint; minUnderlyingOut: bigint }> {
+  const underlyingOut = await read(net, router, ROUTER.quoteWithdraw, shares)
+  return { underlyingOut, minUnderlyingOut: (underlyingOut * (10_000n - REDEEM_SLIPPAGE_BPS)) / 10_000n }
 }
 
 /** The shares an amount of underlying buys, which is the direction `quote` does not go. */
