@@ -42,6 +42,8 @@ const SHARED = `shared by both:
                                      an owner, or a proposer they added. The Safe is then the
                                      depositor, and the only address that can ragequit
   --rpc-url URL                      your own RPC instead of the public default
+  --all-chains                       on balance, read every chain, not only those the seed has
+                                     found notes on or deposited to before
   --threads N                        prover threads (default: all cores)
   --dry-run                          prove and simulate, but send nothing
 
@@ -95,6 +97,8 @@ try {
   for (const { flag, why } of REJECTS[protocol]) {
     if (v[flag] !== undefined) throw new UsageError(`${protocol} takes no --${flag}: ${why}`)
   }
+  if (v['all-chains'] && head !== 'balance') throw new UsageError('only balance takes --all-chains')
+  if (v['all-chains'] && v.chain !== undefined) throw new UsageError('--all-chains and --chain do not go together')
 
   setRpcUrl(v['rpc-url'])
   const threads = v.threads === undefined ? availableParallelism() : Number(v.threads)

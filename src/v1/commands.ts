@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { sha256 } from '@noble/hashes/sha2.js'
-import { bytesToHex } from '@noble/hashes/utils.js'
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
 import { generateMnemonic } from '@scure/bip39'
 import { wordlist } from '@scure/bip39/wordlists/english.js'
 import { addr } from 'micro-eth-signer'
@@ -34,6 +34,7 @@ import {
   safeQueue,
 } from '../shared/safe.ts'
 import { makeSigner, type Signer, type SignerOpts } from '../shared/signer.ts'
+import { markUsed, usedOf } from '../shared/used.ts'
 import { type Account, recover, spendable } from './account.ts'
 import {
   type AspSet,
@@ -66,6 +67,7 @@ import {
 import {
   depositSecrets,
   isMnemonic,
+  type MasterKeys,
   masterKeys,
   mnemonicFromSignature,
   nullifierHash,
@@ -206,19 +208,23 @@ async function loadPool(chainId: number, key: string): Promise<Loaded> {
 const statusOf = (a: Account, asp: AspSet) =>
   a.ragequit ? 'ragequit' : a.note.value === 0n ? 'empty' : asp.labels.has(a.label) ? 'approved' : 'not approved yet'
 
-async function balance(chain?: number) {
+/** Whose list of used chains: a hash of the master nullifier, which says which seed and spends nothing. */
+const usedKey = (k: MasterKeys) => bytesToHex(sha256(utf8ToBytes(String(k.masterNullifier))))
+
+async function balance(chain?: number, allChains = false) {
   let found = 0
-  for (const { chainId, url } of await readChains(chain)) {
+  const k = masterKeys(mnemonic())
+  for (const { chainId, url } of usedOf(HOME, usedKey(k), await readChains(chain), allChains)) {
     const net = await connect(chainId, url)
     const ps = await pools(net, chainId)
     const [evs, scopes] = await Promise.all([
       syncPools(net, ps),
       Promise.all(ps.map((p) => read(net, p.address, POOL.SCOPE))),
     ])
-    const k = masterKeys(mnemonic())
     for (const [i, p] of ps.entries()) {
       const { accounts } = recover(k, scopes[i]!, evs[i]!)
       if (!accounts.length) continue
+      markUsed(HOME, usedKey(k), chainId)
       const asp = await aspSet(net, p, scopes[i]!, log)
       out(`${chainName(chainId)} ${p.key}`)
       out(`  ${'#'.padEnd(4)} ${'DEPOSITED'.padStart(22)} ${'BALANCE'.padStart(22)}  ${'STATUS'.padEnd(17)} LABEL`)
@@ -362,6 +368,9 @@ async function deposit(
     ? TOKEN_DEPOSIT.encodeInput({ _asset: p.asset, _value: amount, _precommitment: pre })
     : ENTRYPOINT.deposit.encodeInput(pre)
   const value = token ? 0n : amount
+  // Before sending, not after: a deposit that lands while the wallet's answer
+  // is lost must still be on the list `balance` reads.
+  markUsed(HOME, usedKey(k), chainId)
   if (safe && queue)
     return proposeDeposit(net, p, safe, queue, signer, { to: p.entrypoint, value, data }, amount, index)
   if (token) await allow(net, signer, p, amount)
@@ -700,7 +709,7 @@ export async function run(cmd: string, rest: string[], v: Flags, c: Common): Pro
     setup: () => setup(),
     init: () => init({ import: v.import, fromWallet: v['from-wallet'], chain, sig: c.sig }),
     pools: () => poolsCmd(chain),
-    balance: () => balance(chain),
+    balance: () => balance(chain, v['all-chains']),
     sync: () => syncCmd(chain),
     deposit: () => deposit(rest[0], rest[1], chain ?? 1, c.sig, c.safe),
     withdraw: () =>

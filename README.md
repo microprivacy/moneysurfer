@@ -68,6 +68,9 @@ apart from its mainnet ones. Each chain reads through a default public RPC, and
 `--rpc-url` (or `MONEYSURFER_RPC`) with a key of your own replaces it. Like V1's, it
 reads every other chain when no `--chain` is given, and an `--rpc-url` serves the chain it is on.
 
+In both, `balance` reads only the chains the seed has found notes on or deposited to, once it
+knows of any; `--all-chains` reads every chain, for a seed used from another machine.
+
 Run `moneysurfer help` for all commands and options.
 
 ## License
