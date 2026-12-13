@@ -89,6 +89,23 @@ async function localKey(o: SignerOpts): Promise<string | Uint8Array | undefined>
   }
 }
 
+const hexNum = (n: bigint) => `0x${n.toString(16)}`
+
+/**
+ * The gas `call` needs in the block it will land in. Estimated against the
+ * latest block, a call can come out short: that block's once-per-block work --
+ * Aave accruing a reserve's interest, say -- may already be done, and the
+ * next block does it again. `pending` is the next block, so the estimate is
+ * made there; `latest` only for a node that refuses `pending`. The 10% is for
+ * transactions mined ahead of this one that move what it reads, like a
+ * deposit that shifts where its leaf goes in the tree.
+ */
+async function gasFor(net: RpcClient, from: string, { to, value = 0n, data }: Call): Promise<bigint> {
+  const tx = { from, to, value: hexNum(value), data: hexData(data) }
+  const gas = await net.estimateGas(tx, 'pending').catch(() => net.estimateGas(tx, 'latest'))
+  return (gas * 11n) / 10n
+}
+
 /** Long enough for a congested block or two; past this the tx was likely dropped or replaced. */
 const RECEIPT_TIMEOUT_MS = 15 * 60_000
 
@@ -107,16 +124,17 @@ function localSigner(net: RpcClient, privateKey: string | Uint8Array): Signer {
   const address = addr.fromPrivateKey(privateKey)
   return {
     address,
-    async send({ to, value = 0n, data }) {
-      // micro-eth-signer fills nonce, gas and fees. 'ethers_v6' is only the name
+    async send(call) {
+      const { to, value = 0n, data } = call
+      // micro-eth-signer fills nonce and fees. 'ethers_v6' is only the name
       // of its fee formula (ethers is not involved): maxFee = 2 x base fee + tip.
       // The default formula caps at 1.2 x, which a couple of full blocks outgrow,
       // leaving the tx stuck. The cap is a ceiling -- you still pay base + tip.
-      const prepared = await net.prepare({ from: address, to, value, data: hexData(data) }, 'ethers_v6')
-      const tx = Transaction.prepare({
-        ...prepared,
-        gasLimit: (prepared.gasLimit * 12n) / 10n, // unused gas is refunded; an undershoot reverts
-      }).signBy(privateKey)
+      const [prepared, gasLimit] = await Promise.all([
+        net.prepare({ from: address, to, value, data: hexData(data) }, 'ethers_v6'),
+        gasFor(net, address, call),
+      ])
+      const tx = Transaction.prepare({ ...prepared, gasLimit }).signBy(privateKey)
       const hash = tx.hash
       try {
         await net.broadcast(tx)
@@ -166,15 +184,19 @@ async function walletSigner(wallet: RpcClient, net: RpcClient, chainId: number, 
   const address = await walletAccount(wallet, from)
   return {
     address,
-    async send({ to, value = 0n, data }) {
+    async send(call) {
+      const { to, value = 0n, data } = call
+      const gas = await gasFor(net, address, call)
       await onChain()
-      // The wallet fills in nonce, gas and fees, and asks its user to approve.
+      // The wallet fills in nonce and fees, and asks its user to approve. Gas
+      // is given: a wallet's own estimate is of the latest block, unpadded.
       const hash = (await wallet.call('eth_sendTransaction', {
         from: address,
         to,
-        value: `0x${value.toString(16)}`,
+        value: hexNum(value),
         data: hexData(data),
-        chainId: `0x${chainId.toString(16)}`,
+        gas: hexNum(gas),
+        chainId: hexNum(BigInt(chainId)),
       })) as string
       return confirm(net, hash)
     },
