@@ -9,11 +9,15 @@
  * bound is computed or how the call is encoded fails loudly.
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { bytesToHex } from '@noble/hashes/utils.js'
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
+import { Decoder } from 'micro-eth-signer/abi.js'
 import { type Asset, pickAsset } from '../src/v2/chain.ts'
-import { payoutRouting } from '../src/v2/crypto.ts'
-import { explainRouterRevert, HEADROOM_PPM, ROUTER, ROUTER_ERRORS, withHeadroom } from '../src/v2/zap.ts'
+import { decodePayoutRouting, payoutRouting } from '../src/v2/crypto.ts'
+import { explainRouterRevert, HEADROOM_PPM, ROUTER, ROUTER_ABI, ROUTER_ERRORS, withHeadroom } from '../src/v2/zap.ts'
+
+type Vectors = { routerWithdraw: { tx: string; to: string; input: string } }
 
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
 const PP_USDC = '0xC246aFb23482fF9596E9cee5f1f678eFe0EB1ad6'
@@ -139,4 +143,28 @@ test('an enabled asset of that name wins over a wrapping route', () => {
 
 test('an asset nobody configured is refused with the list of ones that are', () => {
   assert.throws(() => pickAsset(PRODUCTION, 'dai'), /no asset 'dai' -- eth, ppusdc/)
+})
+
+test('withdrawToUnderlying re-encodes a relayed redemption the app sent, to the byte', () => {
+  // 0x3722f0e9...: 0xbow's relayer redeeming ppETH for ETH through the ETH router.
+  const w = (JSON.parse(readFileSync(new URL('v2-vectors.json', import.meta.url), 'utf8')) as Vectors).routerWithdraw
+  const dec = new Decoder()
+  dec.add(w.to, ROUTER_ABI)
+  const r = dec.decode(w.to, hexToBytes(w.input.slice(2)))
+  assert.ok(r && !Array.isArray(r) && r.name === 'withdrawToUnderlying')
+  const args = r.value as Parameters<typeof ROUTER.withdrawToUnderlying.encodeInput>[0]
+  assert.equal(`0x${bytesToHex(ROUTER.withdrawToUnderlying.encodeInput(args))}`, w.input)
+  // The router is the processooor, the routing pays the recipient and the
+  // relayer's fee, and the change note is sealed to its owner: 196 bytes.
+  assert.equal(args.transactParams.processooor.toLowerCase(), w.to.toLowerCase())
+  const routing = decodePayoutRouting(args.transactParams.data)
+  assert.equal(routing.feeRecipient, '0xfdece433a742f4c1b7020ad1731ffe24a47d9a2a')
+  assert.deepEqual(
+    args.notes.map((n) => n.ciphertext.length),
+    [196],
+  )
+  // 1% under quoteWithdraw of the recipient's shares, which are worth a little
+  // more than par: the floor sits just under what they redeem for.
+  const shares = args.proof.pubSignals[5]![0]! - routing.feeAmount
+  assert.ok(args.minUnderlyingOut < shares && args.minUnderlyingOut > (shares * 99n) / 100n)
 })

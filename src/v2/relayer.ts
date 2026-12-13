@@ -174,7 +174,11 @@ export function wireProof(p: Proof) {
   }
 }
 
-/** Hand a proven withdrawal to the relayer; it answers with the transaction it sent. */
+/**
+ * Hand a proven withdrawal to the relayer; it answers with the transaction it
+ * sent. With `redeem`, the proof names that PPRouter as its processor and the
+ * relayer calls `withdrawToUnderlying` on it rather than its own relay.
+ */
 export async function relay(
   base: string,
   o: {
@@ -182,6 +186,7 @@ export async function relay(
     proof: Proof
     notes: { hint: string; ciphertext: Uint8Array }[]
     inputs: number
+    redeem?: { router: string; minUnderlyingOut: bigint }
   },
 ): Promise<string> {
   const reply = await request(`${base}/v1/relay/${CHAIN_TYPE}/${chainId()}/withdrawal`, {
@@ -190,6 +195,7 @@ export async function relay(
     noteData: o.notes.map((n) => ({ hint: n.hint, data: `0x${bytesToHex(n.ciphertext)}` })),
     inputNullifierNumber: o.inputs,
     outputCommitmentNumber: o.notes.length,
+    ...(o.redeem && { processorAddress: o.redeem.router, minUnderlyingOut: String(o.redeem.minUnderlyingOut) }),
   })
   if (typeof reply.txHash !== 'string')
     throw new Error(`the relayer answered without a transaction: ${JSON.stringify(reply)}`)

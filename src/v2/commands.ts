@@ -90,11 +90,11 @@ import {
   secretDerivationTypedData,
   transactContext,
 } from './crypto.ts'
-import { buildDeposit, NO_NOTE, queuedDeposits } from './deposit.ts'
+import { buildDeposit, type NoteData, queuedDeposits, selfNote } from './deposit.ts'
 import { ragequit as ragequitWitness, transact as transactWitness } from './notes.ts'
 import { type Proof, prove, solidityProof } from './prover.ts'
 import { type Details, type Quote, quoteGross, RELAY, relay, details as relayerDetails } from './relayer.ts'
-import { assertRouter, explainRouterRevert, HEADROOM_PPM, quote, ROUTER, sharesFor } from './zap.ts'
+import { assertRouter, explainRouterRevert, HEADROOM_PPM, quote, ROUTER, redeemQuote, sharesFor } from './zap.ts'
 
 const log = (s: string) => process.stderr.write(`${s}\n`)
 const out = (s: string) => process.stdout.write(`${s}\n`)
@@ -775,17 +775,24 @@ async function withdraw(
   // the sync and the proof, so a missing wallet fails in a second. A relayer's
   // PrivacyPoolRelay is the processooor otherwise, and nobody here signs.
   const signer = relayed ? undefined : await signerFor(net, c, owner)
-  const processor = relayed ? RELAY_ADDR : (c.safe ?? signer!.address)
+  // A wrapped asset is paid out as its underlying, as the app pays it: the
+  // proof names the asset's PPRouter as the processooor, whoever submits, and
+  // the router redeems the shares and pays the recipient -- and a relayer's
+  // fee -- in the underlying. Paid to the PrivacyPoolRelay instead, the
+  // recipient gets the vault's shares.
+  const router = asset.router
+  if (router) await assertRouter(net, router.address, asset.tokenId, ENTRYPOINT_ADDR)
+  const processor = router ? router.address : relayed ? RELAY_ADDR : (c.safe ?? signer!.address)
   // **The pool pays the processooor, and nobody else.** `routing.recipient` is
-  // read by the PrivacyPoolRelay a relayer submits through -- it is that
-  // contract which splits the payout and takes its fee -- and the PoolVault
-  // itself hands `amountOut` straight to msg.sender, which it requires to be
-  // the processooor the proof names. Replaying a mined transact from any other
-  // sender reverts, so submitting yourself there is no arrangement where this
-  // pays someone else. Withdrawing 0.004 ETH to a third party paid the
-  // submitter instead before this was checked:
+  // read by the PrivacyPoolRelay a relayer submits through, or by the router --
+  // it is that contract which splits the payout and takes its fee -- and the
+  // PoolVault itself hands `amountOut` straight to msg.sender, which it
+  // requires to be the processooor the proof names. Replaying a mined transact
+  // from any other sender reverts, so submitting yourself straight to the pool
+  // is no arrangement where this pays someone else. Withdrawing 0.004 ETH to a
+  // third party paid the submitter instead before this was checked:
   // 0x7ef8c18d5dcf5148f0725e588aa96f4658959432cee33826f3205e5309690b60.
-  if (!relayed && recipient.toLowerCase() !== processor.toLowerCase()) {
+  if (!relayed && !router && recipient.toLowerCase() !== processor.toLowerCase()) {
     throw new UsageError(
       `a spend pays whoever submits it -- ${processor} -- and the pool will not pay ${recipient}:\n` +
         '  it hands the amount to msg.sender and requires that to be the processooor the proof names.\n' +
@@ -818,35 +825,49 @@ async function withdraw(
   leafIndexOf(state, commitmentLeaf(a.note.commitment, timestamp))
   aspIndexOf(asp, a.label)
 
-  const notes = [NO_NOTE]
   // One input, one output: the change. Its value is settled by the event, which
   // is what lets `balance` follow the lineage afterwards without decrypting
-  // anything.
-  const proveSpend = (amountOut: bigint, data: Uint8Array): Promise<Proof> => {
-    const outputs = [
-      {
-        owner,
-        noteSecret: changeSecret(root, a.label, BigInt(a.spends.length)),
-        value: a.note.value - amountOut,
-        label: a.label,
-      },
-    ]
+  // anything. Every seal is fresh and the context binds it, so each proof
+  // carries the note data it was proven against.
+  type Spend = { proof: Proof; notes: NoteData[] }
+  const proveSpend = async (amountOut: bigint, data: Uint8Array): Promise<Spend> => {
+    const change = {
+      owner,
+      noteSecret: changeSecret(root, a.label, BigInt(a.spends.length)),
+      value: a.note.value - amountOut,
+      label: a.label,
+    }
+    const notes = [selfNote(keys.viewingPublicKey, { ...change, tokenId: asset.tokenId })]
     log(`proving ${transactCircuit(1, 1)} on ${c.threads} threads ...`)
     const t = transactWitness(
       { owner, privateNullifyingKey: keys.privateNullifyingKey, privateRevocableKey: keys.privateRevocableKey },
       [note],
-      outputs,
+      [change],
       { state, keystore: ks, asp: asp.tree },
       { amountOut, context: transactContext(processor, data, notes) },
     )
-    return prove(t.circuit, t.input, c.threads)
+    return { proof: await prove(t.circuit, t.input, c.threads), notes }
   }
-  const transactArgs = (proof: Proof, data: Uint8Array) => {
+  const transactArgs = ({ proof, notes }: Spend, data: Uint8Array) => {
     const s = solidityProof(proof)
     return {
       proof: { pA: s.pA, pB: s.pB, pC: s.pC, pubSignals: groupTransact(proof.publicSignals, 1, 1) },
       transactParams: { processooor: processor, data },
       notes: notes.map((n) => ({ hint: hexToBytes(n.hint.slice(2)), ciphertext: n.ciphertext })),
+    }
+  }
+  // The router's call, with the SDK's floor under what the recipient's
+  // `shares` redeem for. It is quoted after proving: the share price only
+  // climbs, and the floor is what protects the recipient from a sandwich.
+  const redeemCall = async (spend: Spend, data: Uint8Array, shares: bigint) => {
+    const q = await redeemQuote(net, router!.address, shares)
+    log(
+      `  redeemed to ${spendOf(asset, q.underlyingOut)} for ${recipient}, at least ${spendOf(asset, q.minUnderlyingOut)}`,
+    )
+    const args = { ...transactArgs(spend, data), minUnderlyingOut: q.minUnderlyingOut }
+    return {
+      call: { to: router!.address, value: 0n, data: ROUTER.withdrawToUnderlying.encodeInput(args) },
+      minUnderlyingOut: q.minUnderlyingOut,
     }
   }
 
@@ -855,15 +876,16 @@ async function withdraw(
     const data = payoutRouting({ recipient, feeRecipient: recipient, feeAmount: 0n, nativeGas: 0n })
     log(`withdrawing ${amountOf(asset, value)} from account #${a.index + 1n} to ${recipient}`)
     if (a.note.value > value) log(`  ${amountOf(asset, a.note.value - value)} stays in the pool as a new note`)
-    const proof = await proveSpend(value, data)
-    const calldata = POOL.transact.encodeInput(transactArgs(proof, data))
-    const call = { to: POOL_ADDR, value: 0n, data: calldata }
+    const spend = await proveSpend(value, data)
+    const call = router
+      ? (await redeemCall(spend, data, value)).call
+      : { to: POOL_ADDR, value: 0n, data: POOL.transact.encodeInput(transactArgs(spend, data)) }
     if (c.safe)
       return proposeCalls(net, c, [call], 'the withdrawal', await spendNonce(net, c.safe, a, keys.privateNullifyingKey))
     await simulate(net, signer!.address, call, asset)
-    log('simulated: the pool accepts it')
+    log(`simulated: the ${router ? 'router' : 'pool'} accepts it`)
     if (c.dryRun) {
-      out(JSON.stringify({ to: call.to, data: hex(calldata), recipient, amountOut: String(value) }, null, 2))
+      out(JSON.stringify({ to: call.to, data: hex(call.data), recipient, amountOut: String(value) }, null, 2))
       return
     }
     log(`submitting from ${signer!.address} -- this links that address to the withdrawal`)
@@ -882,7 +904,7 @@ async function withdraw(
   // A quote lives about a minute, and a slow machine can outlast it proving.
   // The proof binds the routing, not the relayer's signature over it, so a
   // fresh quote for the same fee keeps the same proof.
-  let proof = await proveSpend(r.quote.amountSent, r.quote.data)
+  let spend = await proveSpend(r.quote.amountSent, r.quote.data)
   for (let tries = 0; Date.now() > r.quote.expiration - 5_000; tries++) {
     if (tries === 3)
       throw new Error("the relayer's quote keeps expiring before the proof is ready -- try more --threads")
@@ -894,23 +916,29 @@ async function withdraw(
     r = { ...r, quote: q }
     if (!same) {
       log(`  the fee moved to ${amountOf(asset, q.feeAmount)}`)
-      proof = await proveSpend(q.amountSent, q.data)
+      spend = await proveSpend(q.amountSent, q.data)
     }
   }
 
   // The whole relay, simulated as the relayer would send it: roots, context,
-  // nullifier and the fee split -- before it is handed over.
-  const calldata = RELAY.relay.encodeInput(transactArgs(proof, r.quote.data))
-  const sim = await net.dryRun({ from: r.details.relayerAddress, to: RELAY_ADDR, data: hex(calldata) })
-  if (!sim.success) throw new UsageError(`it would revert, nothing was sent: ${sim.reason}`)
-  log('simulated: the relay accepts it')
+  // nullifier, the fee split and the redemption -- before it is handed over.
+  const redeem = router && (await redeemCall(spend, r.quote.data, r.quote.amount))
+  const call = redeem
+    ? redeem.call
+    : { to: RELAY_ADDR, value: 0n, data: RELAY.relay.encodeInput(transactArgs(spend, r.quote.data)) }
+  const sim = await net.dryRun({ from: r.details.relayerAddress, to: call.to, data: hex(call.data) })
+  if (!sim.success) {
+    const why = router && explainRouterRevert((sim as { data?: string }).data, units(asset).symbol)
+    throw new UsageError(`it would revert, nothing was sent: ${why ?? sim.reason}`)
+  }
+  log(`simulated: the ${router ? 'router' : 'relay'} accepts it`)
   if (c.dryRun) {
     out(
       JSON.stringify(
         {
           relayer: r.base,
-          to: RELAY_ADDR,
-          data: hex(calldata),
+          to: call.to,
+          data: hex(call.data),
           recipient,
           amountOut: String(r.quote.amountSent),
           fee: String(r.quote.feeAmount),
@@ -922,7 +950,12 @@ async function withdraw(
     return
   }
   const spent = nullifierOf(keys.privateNullifyingKey, a.note.commitment)
-  const tx = await relay(r.base, { quote: r.quote, proof, notes, inputs: 1 })
+  const tx = await relay(r.base, {
+    quote: r.quote,
+    ...spend,
+    inputs: 1,
+    redeem: redeem && { router: router.address, minUnderlyingOut: redeem.minUnderlyingOut },
+  })
   log(`relayer sent ${tx} -- waiting for the chain`)
   // The chain, not the relayer, says when it is done.
   for (const deadline = Date.now() + 15 * 60_000; Date.now() < deadline; await sleep(4000)) {
@@ -1044,8 +1077,9 @@ export const HELP: string = `moneysurfer v2 -- Privacy Pools V2 from the command
                                      <to> gets <amount> less its fee
        --id N                        from account #N (default: the first that can)
        --relayer URL                 use this relayer instead of 0xbow's
-       --self | --safe SAFE          submit and pay gas yourself, or have a Safe submit it
-                                     <to> has to be the submitter then: the pool pays msg.sender
+       --self | --safe SAFE          submit and pay gas yourself, or have a Safe submit it;
+                                     <to> has to be the submitter then, unless the asset is
+                                     wrapped: its router pays <to>, while the pool pays msg.sender
        --owner ADDR                  with --safe: spend ADDR's notes, not the Safe's
   v2 ragequit <asset> --id N         take a note back publicly, to the owning address
   v2 status | trees                  the deployment, and both trees rebuilt from logs
@@ -1060,7 +1094,8 @@ amounts are human units of what you spend. For a wrapped asset (usdc, usdt) a de
 the underlying, while the note's value is in the yield vault's shares -- and a share is worth
 more than a dollar, so 10 USDC buys under 10 ppUSDC and falls below the minimum. About
 10.02 usdc is the real floor; the error says so with the number of the day. A withdrawal
-spends the note, so its amount is in shares, and shares are what it pays out.
+spends the note, so its amount is in shares; the router redeems them and <to> gets the
+underlying (ETH itself for ppETH), at least 99% of what they quote for when it is proven.
 
 A relayer's fee is mostly the gas of the withdrawal, not a share of it, so the 1% default
 refuses the smallest ones; the error says what was asked.
