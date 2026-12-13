@@ -31,6 +31,7 @@ import { type Common, checksummed, type Flags } from '../shared/flags.ts'
 import { assertChain, read, rpc } from '../shared/rpc.ts'
 import { batch, nextNonce, prepareSafeTx, proposeSafeTx, queuedWith, type SafeCall, safeQueue } from '../shared/safe.ts'
 import { makeSigner, type Signer, signerAddress } from '../shared/signer.ts'
+import { markUsed, usedOf } from '../shared/used.ts'
 import { type Account, recover, spendable } from './account.ts'
 import { builtFrom, current, fetchArtifact, have, pinned, verificationKey } from './artifacts.ts'
 import {
@@ -259,19 +260,25 @@ async function poolsCmd() {
   out('a 10 ppUSDC minimum costs a little over 10 USDC, because a share is worth more than a dollar.')
 }
 
-/** Every chain's notes, as V1's `balance` does, unless --chain names one. */
-async function balance(c: Common, chain?: number) {
+/** Whose list of used chains: the owner and the public nullifying key, so a second seed or address keeps its own. */
+const usedKey = (keys: Keys, owner: string) =>
+  `${owner.toLowerCase()}:${hex32(nullifyingKeyHash(keys.privateNullifyingKey))}`
+
+/** Every chain's notes, as V1's `balance` does, unless --chain names one -- of those the seed has used. */
+async function balance(c: Common, chain?: number, allChains = false) {
   const root = rootSecret()
   const keys = deriveKeys(root)
-  const chains = await readChains(chain)
   // Resolved once, and without asking a wallet to switch: the address is the same on every chain.
   const owner = checksummed(c.safe ?? c.sig.from ?? (await signerAddress(c.sig)))
   let found = false
-  for (const { chainId: id, url } of chains) {
+  for (const { chainId: id, url } of usedOf(HOME, usedKey(keys, owner), await readChains(chain), allChains)) {
     setChain(id)
     const net = rpc(url)
     await assertChain(net, id)
-    if (await chainBalance(net, keys, root, owner, !found)) found = true
+    if (await chainBalance(net, keys, root, owner, !found)) {
+      found = true
+      markUsed(HOME, usedKey(keys, owner), id)
+    }
   }
   if (!found) log(`no notes found for this seed at ${owner}`)
 }
@@ -501,6 +508,10 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
       : asset.tokenId
   const approvalSpender = asset.router ? asset.router.address : ENTRYPOINT_ADDR
   const approvalAmount = asset.router ? routerSpend : value + fee
+
+  // Before sending, not after: a deposit that lands while the wallet's answer
+  // is lost must still be on the list `balance` reads.
+  if (!c.dryRun) markUsed(HOME, usedKey(keys, owner), chainId())
 
   if (c.safe) {
     const calls: SafeCall[] = []
@@ -1078,7 +1089,7 @@ export async function run(cmd: string, rest: string[], v: Flags, c: Common): Pro
     init: () => init({ import: v.import, fromWallet: v['from-wallet'], sig: c.sig }),
     register: () => register(c),
     pools: () => poolsCmd(),
-    balance: () => balance(c, chain),
+    balance: () => balance(c, chain, v['all-chains']),
     sync: () => syncCmd(),
     deposit: () => deposit(rest[0], rest[1], c),
     withdraw: () => withdraw(rest[0], rest[1], rest[2], v, c),

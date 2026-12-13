@@ -30,6 +30,7 @@ export const OPTIONS = {
   keystore: { type: 'string' },
   from: { type: 'string' },
   owner: { type: 'string' },
+  'all-chains': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const
 
@@ -51,6 +52,7 @@ export type Flags = {
   keystore?: string
   from?: string
   owner?: string
+  'all-chains'?: boolean
   help?: boolean
 }
 
