@@ -822,6 +822,12 @@ async function withdraw(
   const ev = await sync(net, log)
   const { accounts } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
   const amount = amountArg === 'all' ? 'all' : parseUnits(amountArg, asset.decimals)
+  if (!accounts.some(spendable)) {
+    throw new UsageError(
+      `no ${asset.symbol} notes for this seed at ${owner} -- notes belong to the address they were made for;\n` +
+        `  \`moneysurfer v2 balance\` prints the one it looked at, and --owner spends another address's through a Safe`,
+    )
+  }
   const a = pickNote(accounts, amount, v.id)
   const value = amount === 'all' ? a.note.value : amount
   if (value <= 0n || value > a.note.value) {
