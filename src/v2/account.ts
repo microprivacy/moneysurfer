@@ -148,9 +148,7 @@ function follow(
     const value = note.value - t.amountOut
     const guess = noteCommitment(owner, { noteSecret, tokenId, value, label })
     if (!t.commitments.includes(guess)) {
-      lost =
-        `the spend in ${t.tx} left change this seed does not derive -- it was made by another client, ` +
-        'or from several notes at once. The note below is the last one this client can account for'
+      lost = `${t.tx} left change this seed does not derive. Showing last known balance.`
       break
     }
     note = { noteSecret, tokenId, value, label, commitment: guess, child }

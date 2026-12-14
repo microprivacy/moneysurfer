@@ -33,7 +33,7 @@ import { batch, nextNonce, prepareSafeTx, proposeSafeTx, queuedWith, type SafeCa
 import { makeSigner, type Signer, signerAddress } from '../shared/signer.ts'
 import { markUsed, usedOf } from '../shared/used.ts'
 import { type Account, recover, spendable } from './account.ts'
-import { builtFrom, current, fetchArtifact, have, pinned, verificationKey } from './artifacts.ts'
+import { builtFrom, current, fetchArtifact, verificationKey } from './artifacts.ts'
 import {
   ASP,
   type Asset,
@@ -68,7 +68,6 @@ import {
   readChains,
   rpcUrl,
   setChain,
-  transactCircuit,
   UsageError,
 } from './config.ts'
 import {
@@ -136,7 +135,7 @@ function rootSecret(): Uint8Array {
 function saveMnemonic(words: string) {
   mkdirSync(dirname(MNEMONIC_FILE), { recursive: true, mode: 0o700 })
   writeFileSync(MNEMONIC_FILE, `${words}\n`, { mode: 0o600, flag: 'wx' })
-  log(`seed saved to ${MNEMONIC_FILE} -- back it up. It is the only key to every note you make.`)
+  log(`Seed saved. Back up ${MNEMONIC_FILE}`)
 }
 
 async function readStdin(): Promise<string> {
@@ -147,7 +146,7 @@ async function readStdin(): Promise<string> {
 }
 
 async function init(o: { import?: boolean; fromWallet?: boolean; sig: Common['sig'] }) {
-  if (existsSync(MNEMONIC_FILE)) throw new UsageError(`${MNEMONIC_FILE} exists already -- refusing to replace it`)
+  if (existsSync(MNEMONIC_FILE)) throw new UsageError(`${MNEMONIC_FILE} already exists`)
   if (o.import) {
     const words = await readStdin()
     if (!validateMnemonic(words, wordlist)) throw new UsageError('that is not a valid BIP-39 mnemonic')
@@ -157,14 +156,12 @@ async function init(o: { import?: boolean; fromWallet?: boolean; sig: Common['si
     // "Sign in with wallet": the root secret is HKDF of the signature's r, so
     // the signature must be deterministic -- ask for it twice and compare.
     const signer = await makeSigner(await connect(), chainId(), o.sig)
-    log(`asking ${signer.address} to sign the secret-derivation message, twice ...`)
+    log(`Sign the seed message twice with ${signer.address}`)
     const typed = secretDerivationTypedData(signer.address)
     const [a, b] = [await signer.signTyped(typed), await signer.signTyped(typed)]
-    if (a !== b) throw new Error('the wallet signed the same message differently twice; it cannot derive a stable seed')
+    if (a !== b) throw new Error('wallet signatures differ; cannot derive a stable seed')
     saveMnemonic(entropyToMnemonic(rootSecretFromSignature(a, signer.address), wordlist))
-    log(`these words carry the root secret privacypools.com derives for ${signer.address}`)
-    log('  UNVERIFIED: the derivation was recovered from the app bundle and has never been checked')
-    log('  against an account the app itself made. Confirm `register` before funding anything.')
+    log('Unverified wallet derivation. Check `moneysurfer v2 register --dry-run` before funding.')
     return
   }
   const words = generateMnemonic(wordlist, 256)
@@ -208,15 +205,9 @@ async function setup(which: string[]) {
   for (const c of circuits) {
     if (!CIRCUITS[c]) throw new UsageError(`unknown circuit '${c}'`)
     for (const kind of ['wasm', 'zkey', 'vkey'] as const) {
-      if (current(c, kind)) {
-        log(`have ${c}.${kind}`)
-        continue
-      }
-      // A file that is there but not pinned is from an older set: the first
-      // ceremony's keys, which the verifiers have since stopped accepting.
-      log(`${have(c, kind) ? 'replacing an out-of-date' : 'downloading'} ${c}.${kind} ...`)
-      const bytes = await fetchArtifact(c, kind)
-      log(`  ${bytes.length} bytes, sha256 ${pinned(c, kind)} matches`)
+      if (current(c, kind)) continue
+      log(`Downloading ${c}.${kind}`)
+      await fetchArtifact(c, kind)
     }
     out(`${c}: nPublic ${verificationKey(c).nPublic}`)
   }
@@ -246,18 +237,15 @@ async function poolsCmd() {
     // A disabled underlying is still what `deposit <its key>` spends: the router wraps it.
     const how = !a.enabled
       ? route
-        ? `wrapped into ${route.key} on deposit`
+        ? `wraps to ${route.key}`
         : 'disabled'
       : a.router
-        ? `${a.router.underlyingSymbol}, wrapped by ${a.router.address.slice(0, 10)}`
+        ? `${a.router.underlyingSymbol} via ${a.router.address.slice(0, 10)}`
         : a.symbol
     out(
       `${a.key.padEnd(8)} ${a.tokenId.padEnd(42)} ${String(a.decimals).padStart(3)} ${min.padStart(18)} ${fee.padStart(6)} ${String(notes(a)).padStart(6)}  ${how}`,
     )
   }
-  out('')
-  out("MINIMUM is in the asset's own units. For a wrapped asset that is shares, not the underlying:")
-  out('a 10 ppUSDC minimum costs a little over 10 USDC, because a share is worth more than a dollar.')
 }
 
 /** Whose list of used chains: the owner and the public nullifying key, so a second seed or address keeps its own. */
@@ -280,13 +268,13 @@ async function balance(c: Common, chain?: number, allChains = false) {
       markUsed(HOME, usedKey(keys, owner), id)
     }
   }
-  if (!found) log(`no notes found for this seed at ${owner}`)
+  if (!found) log(`No notes found for ${owner}`)
 }
 
 /** One chain's part of `balance`; false when the seed has no notes there. */
 async function chainBalance(net: RpcClient, keys: Keys, root: Uint8Array, owner: string, first: boolean) {
   const all = await readAssets(net)
-  const ev = await sync(net, log)
+  const ev = await sync(net)
   const { accounts } = recover(keys, root, owner, [...new Set(all.map((a) => a.tokenId))], ev, chainId())
   if (!accounts.length) return false
 
@@ -294,7 +282,7 @@ async function chainBalance(net: RpcClient, keys: Keys, root: Uint8Array, owner:
   const chain = chainName(chainId())
   if (first) out(owner)
   if ((await read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner)) === 0n)
-    out(`${chain} NOT REGISTERED -- \`moneysurfer v2 register --chain ${chain.toLowerCase()}\` before spending`)
+    out(`${chain} NOT REGISTERED: moneysurfer v2 register --chain ${chain.toLowerCase()}`)
   const byToken = new Map<string, Account[]>()
   for (const a of accounts) {
     const k = a.tokenId.toLowerCase()
@@ -375,15 +363,12 @@ async function register(c: Common) {
       }),
     })
   }
-  if (!calls.length) return log('already registered; nothing to do')
+  if (!calls.length) return log('Already registered')
   if (nullifying !== 0n && nullifying !== wantNullifying) {
-    throw new UsageError(
-      `${owner} is registered with a different nullifying key (${hex32(nullifying)}). ` +
-        "That is another seed's account -- registering again would orphan its notes",
-    )
+    throw new UsageError(`${owner} uses another seed. Replacing its nullifying key would orphan its notes.`)
   }
-  log('this is public: anyone can see this address registered with Privacy Pools, but not its deposits or withdrawals')
-  if (c.safe) return proposeCalls(net, c, calls, 'the registration')
+  log('Registration is public')
+  if (c.safe) return proposeCalls(net, c, calls, 'registration')
   const signer = await signerFor(net, c, owner)
   for (const call of calls) {
     await simulate(net, signer.address, call)
@@ -391,7 +376,7 @@ async function register(c: Common) {
       out(JSON.stringify({ to: call.to, data: hex(call.data), value: '0x0' }, null, 2))
       continue
     }
-    log(`sent: ${await signer.send({ to: call.to, value: call.value, data: call.data })}`)
+    log(`Sent: ${await signer.send({ to: call.to, value: call.value, data: call.data })}`)
   }
 }
 
@@ -428,10 +413,10 @@ async function allow(net: RpcClient, signer: Signer, token: string, spender: str
   if (allowance >= amount) return
   const approve = (value: bigint) => signer.send({ to: token, data: ERC20.approve.encodeInput({ spender, value }) })
   if (await needsReset(net, signer.address, token, spender, allowance, UNLIMITED)) {
-    log(`reset the old allowance: ${await approve(0n)}`)
+    log(`Allowance reset: ${await approve(0n)}`)
   }
-  log(`approving ${spender} to take any amount of ${symbol}, once, so later deposits skip this`)
-  log(`approved: ${await approve(UNLIMITED)}`)
+  log(`Approving unlimited ${symbol}`)
+  log(`Approved: ${await approve(UNLIMITED)}`)
 }
 
 /**
@@ -455,17 +440,13 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
   const net = await connect()
   const all = await readAssets(net)
   const asset = pickAsset(all, key)
-  if (!asset.enabled) {
-    throw new UsageError(
-      `${asset.key} is disabled at the Entrypoint${asset.router ? '' : ' and has no wrapping router -- it cannot be deposited'}`,
-    )
-  }
+  if (!asset.enabled) throw new UsageError(`${asset.key} deposits are disabled`)
   if (await read(net, POOL_ADDR, POOL.paused)) throw new UsageError('the PoolVault is paused')
 
   const { keys, root, owner } = await account(net, c)
   const u = units(asset)
   const spendAmount = parseUnits(amountArg, u.decimals)
-  if (spendAmount <= 0n) throw new UsageError('a deposit of nothing is not a deposit')
+  if (spendAmount <= 0n) throw new UsageError('deposit amount must be positive')
 
   // `value` is what lands in the pool, always in the tokenId's own units. For a
   // wrapped asset that is shares, and the amount the operator typed was
@@ -473,12 +454,11 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
   // at all, or the check would compare two different denominations.
   const value = asset.router ? await sharesFor(net, asset.tokenId, spendAmount) : spendAmount
   if (value < asset.minAmount) {
-    const floor = asset.router
-      ? `${formatUnits((await quote(net, asset.router.address, asset.minAmount)).underlyingNeeded, u.decimals)} ${u.symbol}`
-      : amountOf(asset, asset.minAmount)
+    const cost = asset.router
+      ? ` (~${spendOf(asset, (await quote(net, asset.router.address, asset.minAmount)).underlyingNeeded)})`
+      : ''
     throw new UsageError(
-      `the minimum deposit is ${amountOf(asset, asset.minAmount)}, which costs about ${floor} -- ` +
-        `${spendUnitsNote(asset)}you asked for ${spendOf(asset, spendAmount)}`,
+      `minimum deposit: ${amountOf(asset, asset.minAmount)}${cost}; got ${spendOf(asset, spendAmount)}`,
     )
   }
 
@@ -500,16 +480,11 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
   }
 
   const fee = (value * asset.vettingFeeBPS) / 10_000n
-  log(`depositing ${amountOf(asset, value)} from ${owner}`)
-  // V2 adds the vetting fee on top of the deposit rather than taking it out of
-  // it, which is the opposite of V1 -- say so in the numbers.
-  if (fee > 0n)
-    log(`  it costs ${amountOf(asset, value + fee)}: the ${Number(asset.vettingFeeBPS) / 100}% vetting fee is on top`)
-  log(`  account #${index + 1n}`)
+  log(`Depositing ${amountOf(asset, value)} into #${index + 1n} from ${owner}`)
+  if (fee > 0n) log(`Total: ${amountOf(asset, value + fee)} including ${Number(asset.vettingFeeBPS) / 100}% fee`)
 
   const secrets = depositSecrets(root, asset.tokenId, index, chainId())
-  const started = Date.now()
-  log(`proving on ${c.threads} threads ...`)
+  log('Generating proof')
   const dep = await buildDeposit({
     owner,
     noteSecret: secrets.noteSecret,
@@ -519,8 +494,7 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
     vettingFeeBPS: asset.vettingFeeBPS,
     threads: c.threads,
   })
-  log(`proved in ${((Date.now() - started) / 1000).toFixed(1)}s`)
-  log(`  label ${shortLabel(dep.label)}: the ASP reviews it before it can be spent privately`)
+  log(`Label: ${shortLabel(dep.label)}`)
 
   const wrapped = asset.router ? await wrappedCall(net, asset, dep, value, c) : undefined
   const call = wrapped?.call ?? { to: ENTRYPOINT_ADDR, value: dep.value, data: dep.data }
@@ -543,13 +517,7 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
     const calls: SafeCall[] = []
     if (approvalToken) calls.push(...(await allowCalls(net, c.safe, approvalToken, approvalSpender, approvalAmount)))
     calls.push({ to: call.to, value: call.value, data: call.data })
-    return proposeCalls(
-      net,
-      c,
-      calls,
-      `the deposit; it becomes account #${index + 1n} when executed`,
-      nextNonce(queue!),
-    )
+    return proposeCalls(net, c, calls, calls.length > 1 ? 'deposit + approval' : 'deposit', nextNonce(queue!))
   }
 
   const signer = await signerFor(net, c, owner)
@@ -561,10 +529,7 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
     await allow(net, signer, approvalToken, approvalSpender, approvalAmount, u.symbol)
   }
   if (c.dryRun) {
-    // The approval comes first in the real run, so simulating the deposit
-    // before it is granted reports an allowance it is about to have. Say what
-    // would be sent, then say what the chain made of it, and let the reader
-    // tell the two apart.
+    // The dry run doesn't apply the approval before simulating the deposit.
     out(
       JSON.stringify(
         {
@@ -581,21 +546,19 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
       ),
     )
     const sim = await net.dryRun({ from: owner, to: call.to, value: call.value, data: hex(call.data) })
-    log(
-      sim.success
-        ? 'simulated: the chain accepts it'
-        : `simulated against today's state it reverts: ${explainRouterRevert((sim as { data?: string }).data, units(asset).symbol) ?? sim.reason}` +
-            (approvalToken ? '\n  (expected before the approval above has been made)' : ''),
-    )
+    if (sim.success) log('Simulation passed')
+    else {
+      const why = explainRouterRevert((sim as { data?: string }).data, u.symbol) ?? sim.reason
+      log(`Simulation reverted${approvalToken ? ' (before approval)' : ''}: ${why}`)
+    }
     return
   }
   await simulate(net, signer.address, call, asset)
-  log('simulated: the chain accepts it')
   try {
-    log(`deposited: ${await signer.send({ to: call.to, value: call.value, data: call.data })}`)
+    log(`Deposited: ${await signer.send({ to: call.to, value: call.value, data: call.data })}`)
   } catch (e) {
     throw new Error(
-      `deposit failed or unconfirmed: ${(e as Error).message}\n  check with \`moneysurfer v2 balance\` before trying again`,
+      `deposit failed or unconfirmed: ${(e as Error).message}\nCheck \`moneysurfer v2 balance\` before retrying.`,
     )
   }
 }
@@ -605,8 +568,6 @@ function commitmentAt(tokenId: string, owner: string, s: { noteSecret: bigint; d
   const pre = precommitment(noteAddressHash(owner, s.noteSecret), tokenId, value)
   return commitmentOf(pre, labelOf(pre, s.depositSecret))
 }
-
-const spendUnitsNote = (a: Asset) => (a.router ? `amounts for ${a.key} are in ${units(a).symbol} -- ` : '')
 
 /**
  * The PPRouter call that stands in for a plain deposit. The proof, the note
@@ -628,12 +589,7 @@ async function wrappedCall(
   // default of 1% for a relayer fee would be far too generous a bound here.
   const ppm = c.maxFeePercent === undefined ? HEADROOM_PPM : BigInt(Math.max(1, Math.round(c.maxFeePercent * 10_000)))
   const q = await quote(net, r.address, value, ppm)
-  const u = units(asset)
-  log(`  wrapping: ${formatUnits(q.underlyingNeeded, u.decimals)} ${u.symbol} buys ${amountOf(asset, q.total)}`)
-  log(
-    `  at most  ${formatUnits(q.maxUnderlyingIn, u.decimals)} ${u.symbol} will be taken (${Number(ppm) / 10_000}% over the quote);`,
-  )
-  log('    above that the router reverts and nothing moves')
+  log(`Wrapping ${spendOf(asset, q.underlyingNeeded)} (max ${spendOf(asset, q.maxUnderlyingIn)})`)
   const args = {
     proof: solidityProof(dep.proof),
     noteData: { hint: hexToBytes(dep.noteData.hint.slice(2)), ciphertext: dep.noteData.ciphertext },
@@ -659,7 +615,7 @@ async function simulate(
   const sim = await net.dryRun({ from, to: call.to, value: call.value, data: hex(call.data) })
   if (sim.success) return
   const why = (asset?.router && explainRouterRevert((sim as { data?: string }).data, units(asset).symbol)) ?? sim.reason
-  throw new UsageError(`it would revert, nothing was sent: ${why}`)
+  throw new UsageError(`simulation reverted: ${why}`)
 }
 
 /**
@@ -671,9 +627,7 @@ async function spendNonce(net: RpcClient, safe: string, a: Account, privateNulli
   const q = await safeQueue(net, chainId(), safe)
   const same = queuedWith(q, nullifierOf(privateNullifyingKey, a.note.commitment))
   if (same) {
-    log(
-      `account #${a.index + 1n} has a proposal waiting at nonce ${same.nonce} already; both spend the account, so whichever the owners execute first leaves the other to revert -- reject that one in the Safe app to clear its nonce`,
-    )
+    log(`Conflict: nonce ${same.nonce} also spends #${a.index + 1n}. Reject one proposal.`)
   }
   return nextNonce(q)
 }
@@ -698,9 +652,10 @@ async function proposeCalls(net: RpcClient, c: Common, calls: SafeCall[], what: 
     return
   }
   const signer = await makeSigner(net, chainId(), c.sig)
-  log(`proposing ${what} to Safe ${safe} as ${signer.address}${calls.length > 1 ? ', batched with the approval' : ''}`)
+  log(`Proposing ${what} to Safe ${safe}`)
   const { safeTxHash, queue } = await proposeSafeTx({ net, chainId: chainId(), safe, signer, call, nonce })
-  log(`proposed ${safeTxHash} at nonce ${nonce}; the owners confirm and execute it at ${queue}`)
+  log(`Proposed (nonce ${nonce}): ${safeTxHash}`)
+  log(queue)
 }
 
 // ---------------------------------------------------------------------------
@@ -758,9 +713,7 @@ async function pickRelayer(
       refused.push(`${base}: ${(e as Error).message}`)
     }
   }
-  throw new UsageError(
-    `no relayer takes this withdrawal:\n  ${refused.join('\n  ')}\n  raise --max-fee-percent, name one with --relayer, or pay the gas with --self`,
-  )
+  throw new UsageError(`no available relayer:\n  ${refused.join('\n  ')}`)
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -776,7 +729,7 @@ async function withdraw(
   if ([v.relayer, v.self, c.safe].filter(Boolean).length > 1) {
     throw new UsageError('--relayer, --self and --safe are exclusive')
   }
-  if (c.owner && !c.safe) throw new UsageError('--owner needs --safe: it names whose notes the Safe spends')
+  if (c.owner && !c.safe) throw new UsageError('--owner requires --safe')
   // As in V1, a relayer submits unless --self or --safe says otherwise.
   const relayed = !(v.self || c.safe)
   const recipient = checksummed(to)
@@ -788,7 +741,7 @@ async function withdraw(
   // requires the sender to be the processooor the proof names.
   const { keys, root, owner } = await account(net, c, c.owner)
   if ((await read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner)) === 0n) {
-    throw new UsageError(`${owner} is not in the Keystore -- run \`moneysurfer v2 register\` first`)
+    throw new UsageError(`${owner} not registered. Run \`moneysurfer v2 register\`.`)
   }
   // Submitting yourself, the signer is the processooor and is resolved before
   // the sync and the proof, so a missing wallet fails in a second. A relayer's
@@ -812,20 +765,14 @@ async function withdraw(
   // third party paid the submitter instead before this was checked:
   // 0x7ef8c18d5dcf5148f0725e588aa96f4658959432cee33826f3205e5309690b60.
   if (!relayed && !router && recipient.toLowerCase() !== processor.toLowerCase()) {
-    throw new UsageError(
-      `a spend pays whoever submits it -- ${processor} -- and the pool will not pay ${recipient}:\n` +
-        '  it hands the amount to msg.sender and requires that to be the processooor the proof names.\n' +
-        `  Name ${processor} as the recipient, or leave out ${c.safe ? '--safe' : '--self'} and let a relayer\n` +
-        '  submit it: its PrivacyPoolRelay is then the processooor and pays the recipient.',
-    )
+    throw new UsageError(`recipient must be ${processor} with ${c.safe ? '--safe' : '--self'}; otherwise use a relayer`)
   }
-  const ev = await sync(net, log)
+  const ev = await sync(net)
   const { accounts } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
   const amount = amountArg === 'all' ? 'all' : parseUnits(amountArg, asset.decimals)
   if (!accounts.some(spendable)) {
     throw new UsageError(
-      `no ${asset.symbol} notes for this seed at ${owner} -- notes belong to the address they were made for;\n` +
-        `  \`moneysurfer v2 balance\` prints the one it looked at, and --owner spends another address's through a Safe`,
+      `no spendable ${asset.symbol} notes for this seed at ${owner}. Check \`moneysurfer v2 balance\`${c.safe ? ' or --owner' : ''}.`,
     )
   }
   const a = pickNote(accounts, amount, v.id)
@@ -836,7 +783,7 @@ async function withdraw(
 
   const [state, ks, asp] = await Promise.all([stateTree(net, ev), keystoreTree(net, ev), aspSet(net, log)])
   const timestamp = await read(net, POOL_ADDR, POOL.commitments, a.note.commitment)
-  if (timestamp === 0n) throw new Error('the pool does not hold this note -- re-sync, or it was never mined')
+  if (timestamp === 0n) throw new Error('note missing from pool; retry sync')
   const note = {
     owner,
     noteSecret: a.note.noteSecret,
@@ -863,7 +810,7 @@ async function withdraw(
       label: a.label,
     }
     const notes = [selfNote(keys.viewingPublicKey, { ...change, tokenId: asset.tokenId })]
-    log(`proving ${transactCircuit(1, 1)} on ${c.threads} threads ...`)
+    log('Generating proof')
     const t = transactWitness(
       { owner, privateNullifyingKey: keys.privateNullifyingKey, privateRevocableKey: keys.privateRevocableKey },
       [note],
@@ -886,9 +833,7 @@ async function withdraw(
   // climbs, and the floor is what protects the recipient from a sandwich.
   const redeemCall = async (spend: Spend, data: Uint8Array, shares: bigint) => {
     const q = await redeemQuote(net, router!.address, shares)
-    log(
-      `  redeemed to ${spendOf(asset, q.underlyingOut)} for ${recipient}, at least ${spendOf(asset, q.minUnderlyingOut)}`,
-    )
+    log(`Redeeming for ${spendOf(asset, q.underlyingOut)} (min ${spendOf(asset, q.minUnderlyingOut)})`)
     const args = { ...transactArgs(spend, data), minUnderlyingOut: q.minUnderlyingOut }
     return {
       call: { to: router!.address, value: 0n, data: ROUTER.withdrawToUnderlying.encodeInput(args) },
@@ -899,54 +844,51 @@ async function withdraw(
   if (!relayed) {
     // No relayer, so no fee.
     const data = payoutRouting({ recipient, feeRecipient: recipient, feeAmount: 0n, nativeGas: 0n })
-    log(`withdrawing ${amountOf(asset, value)} from account #${a.index + 1n} to ${recipient}`)
-    if (a.note.value > value) log(`  ${amountOf(asset, a.note.value - value)} stays in the pool as a new note`)
+    log(`Withdrawing ${amountOf(asset, value)} from #${a.index + 1n} to ${recipient}`)
+    if (a.note.value > value) log(`Change: ${amountOf(asset, a.note.value - value)}`)
     const spend = await proveSpend(value, data)
     const call = router
       ? (await redeemCall(spend, data, value)).call
       : { to: POOL_ADDR, value: 0n, data: POOL.transact.encodeInput(transactArgs(spend, data)) }
     if (c.safe)
-      return proposeCalls(net, c, [call], 'the withdrawal', await spendNonce(net, c.safe, a, keys.privateNullifyingKey))
+      return proposeCalls(net, c, [call], 'withdrawal', await spendNonce(net, c.safe, a, keys.privateNullifyingKey))
     await simulate(net, signer!.address, call, asset)
-    log(`simulated: the ${router ? 'router' : 'pool'} accepts it`)
     if (c.dryRun) {
+      log('Simulation passed')
       out(JSON.stringify({ to: call.to, data: hex(call.data), recipient, amountOut: String(value) }, null, 2))
       return
     }
-    log(`submitting from ${signer!.address} -- this links that address to the withdrawal`)
-    log(`sent: ${await signer!.send(call)}`)
+    log(`Public sender: ${signer!.address}`)
+    log(`Withdrawn: ${await signer!.send(call)}`)
     return
   }
 
   const maxPercent = c.maxFeePercent ?? 1
   let r = await pickRelayer(v.relayer ? [v.relayer] : RELAYERS, asset, recipient, value, maxPercent)
-  log(`relayer ${r.base}: fee ${amountOf(asset, r.quote.feeAmount)} to ${r.quote.routing.feeRecipient}`)
-  log(
-    `withdrawing ${amountOf(asset, r.quote.amountSent)} from account #${a.index + 1n}: ${amountOf(asset, r.quote.amount)} to ${recipient}`,
-  )
-  if (a.note.value > r.quote.amountSent)
-    log(`  ${amountOf(asset, a.note.value - r.quote.amountSent)} stays in the pool as a new note`)
+  log(`Withdrawing ${amountOf(asset, r.quote.amountSent)} from #${a.index + 1n} to ${recipient}`)
+  log(`Relayer: ${r.base} (fee: ${amountOf(asset, r.quote.feeAmount)})`)
   // A quote lives about a minute, and a slow machine can outlast it proving.
   // The proof binds the routing, not the relayer's signature over it, so a
   // fresh quote for the same fee keeps the same proof.
   let spend = await proveSpend(r.quote.amountSent, r.quote.data)
   for (let tries = 0; Date.now() > r.quote.expiration - 5_000; tries++) {
-    if (tries === 3)
-      throw new Error("the relayer's quote keeps expiring before the proof is ready -- try more --threads")
-    log('the quote expired while proving; asking again')
+    if (tries === 3) throw new Error('quote expired during proving; increase --threads')
+    log('Refreshing quote')
     const q = await quoteGross(r.base, asset.tokenId, recipient, value)
     const why = tooDear(asset, q, value, maxPercent)
     if (why) throw new UsageError(`the relayer now ${why}`)
     const same = q.amountSent === r.quote.amountSent && bytesToHex(q.data) === bytesToHex(r.quote.data)
     r = { ...r, quote: q }
     if (!same) {
-      log(`  the fee moved to ${amountOf(asset, q.feeAmount)}`)
+      log(`Updated fee: ${amountOf(asset, q.feeAmount)}`)
       spend = await proveSpend(q.amountSent, q.data)
     }
   }
 
-  // The whole relay, simulated as the relayer would send it: roots, context,
-  // nullifier, the fee split and the redemption -- before it is handed over.
+  log(`Net: ${amountOf(asset, r.quote.amount)}`)
+  if (a.note.value > r.quote.amountSent) log(`Change: ${amountOf(asset, a.note.value - r.quote.amountSent)}`)
+
+  // Simulate the full payout from the relayer's address.
   const redeem = router && (await redeemCall(spend, r.quote.data, r.quote.amount))
   const call = redeem
     ? redeem.call
@@ -954,10 +896,10 @@ async function withdraw(
   const sim = await net.dryRun({ from: r.details.relayerAddress, to: call.to, data: hex(call.data) })
   if (!sim.success) {
     const why = router && explainRouterRevert((sim as { data?: string }).data, units(asset).symbol)
-    throw new UsageError(`it would revert, nothing was sent: ${why ?? sim.reason}`)
+    throw new UsageError(`simulation reverted: ${why ?? sim.reason}`)
   }
-  log(`simulated: the ${router ? 'router' : 'relay'} accepts it`)
   if (c.dryRun) {
+    log('Simulation passed')
     out(
       JSON.stringify(
         {
@@ -981,12 +923,12 @@ async function withdraw(
     inputs: 1,
     redeem: redeem && { router: router.address, minUnderlyingOut: redeem.minUnderlyingOut },
   })
-  log(`relayer sent ${tx} -- waiting for the chain`)
+  log(`Pending: ${tx}`)
   // The chain, not the relayer, says when it is done.
   for (const deadline = Date.now() + 15 * 60_000; Date.now() < deadline; await sleep(4000)) {
-    if ((await read(net, POOL_ADDR, POOL.spentNullifiers, spent)) !== 0n) return log(`withdrawn: ${tx}`)
+    if ((await read(net, POOL_ADDR, POOL.spentNullifiers, spent)) !== 0n) return log('Withdrawn')
   }
-  throw new Error('not confirmed within 15 minutes -- check `moneysurfer v2 balance` before trying again')
+  throw new Error('unconfirmed after 15 min. Check `moneysurfer v2 balance` before retrying.')
 }
 
 /**
@@ -1008,7 +950,7 @@ async function ragequit(key: string | undefined, v: Flags, c: Common) {
   const all = await readAssets(net)
   const asset = pickAsset(all, key)
   const { keys, root, owner } = await account(net, c)
-  const ev = await sync(net, log)
+  const ev = await sync(net)
   const { accounts } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
   const a = accounts.find((x) => String(Number(x.index) + 1) === v.id!.replace(/^#/, ''))
   if (!a) throw new UsageError(`no account #${v.id} (see: moneysurfer v2 balance)`)
@@ -1017,7 +959,8 @@ async function ragequit(key: string | undefined, v: Flags, c: Common) {
   const timestamp = await read(net, POOL_ADDR, POOL.commitments, a.note.commitment)
   if (timestamp === 0n) throw new Error('the pool does not hold this note')
 
-  log(`proving on ${c.threads} threads ...`)
+  log(`Public ragequit: ${amountOf(asset, a.note.value)} to ${owner}`)
+  log('Generating proof')
   const witness = ragequitWitness(
     { owner, privateNullifyingKey: keys.privateNullifyingKey, privateRevocableKey: keys.privateRevocableKey },
     { owner, noteSecret: a.note.noteSecret, tokenId: asset.tokenId, value: a.note.value, label: a.label, timestamp },
@@ -1027,13 +970,12 @@ async function ragequit(key: string | undefined, v: Flags, c: Common) {
   const s = solidityProof(proof)
   const data = POOL.ragequit.encodeInput({ pA: s.pA, pB: s.pB, pC: s.pC, pubSignals: s.pubSignals as never })
   const call = { to: POOL_ADDR, value: 0n, data }
-  log(`ragequitting ${amountOf(asset, a.note.value)} back to ${owner} -- this is public`)
   if (c.safe)
-    return proposeCalls(net, c, [call], 'the ragequit', await spendNonce(net, c.safe, a, keys.privateNullifyingKey))
+    return proposeCalls(net, c, [call], 'ragequit', await spendNonce(net, c.safe, a, keys.privateNullifyingKey))
   const signer = await signerFor(net, c, owner)
   await simulate(net, signer.address, call, asset)
   if (c.dryRun) return out(JSON.stringify({ to: call.to, data: hex(data) }, null, 2))
-  log(`ragequit: ${await signer.send(call)}`)
+  log(`Ragequit: ${await signer.send(call)}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,10 +1000,10 @@ async function status() {
   for (const [label, circuit, at] of verifiers) {
     const address = await at
     const how = !current(circuit, 'vkey')
-      ? `run \`moneysurfer v2 setup ${circuit}\` to check it`
+      ? `unchecked: moneysurfer v2 setup ${circuit}`
       : builtFrom(String(await net.call('eth_getCode', address, 'latest')), circuit)
-        ? `built from the pinned ${circuit} key`
-        : `NOT built from the pinned ${circuit} key -- proofs made here will be rejected`
+        ? `${circuit} key verified`
+        : `${circuit} key mismatch: proofs will fail`
     out(`  ${label.padEnd(12)} ${address}  ${how}`)
   }
   out(`  paused       ${await read(net, POOL_ADDR, POOL.paused)}`)
@@ -1077,53 +1019,40 @@ async function status() {
 
 async function trees() {
   const net = await connect()
-  const ev = await sync(net, log)
+  const ev = await sync(net)
   const state = await stateTree(net, ev)
-  out(`state tree     ${state.size} leaves, depth ${state.depth}, root ${hex32(state.root)}  (the pool knows it)`)
+  out(`state tree     ${state.size} leaves, depth ${state.depth}, root ${hex32(state.root)}`)
   const ks = await keystoreTree(net, ev)
-  out(`keystore tree  ${ks.size} leaves, depth ${ks.depth}, root ${hex32(ks.root)}  (the keystore knows it)`)
+  out(`keystore tree  ${ks.size} leaves, depth ${ks.depth}, root ${hex32(ks.root)}`)
   const asp = await aspSet(net, log)
-  out(`association    ${asp.tree.size} leaves, root ${hex32(asp.root)}  (the registry published it)`)
+  out(`association    ${asp.tree.size} leaves, root ${hex32(asp.root)}`)
 }
 
 // ---------------------------------------------------------------------------
 export const HELP: string = `moneysurfer v2 -- Privacy Pools V2 from the command line
 
-  v2 setup [circuit...]              fetch the circuits, check their pinned sha256
-  v2 init                            make a new seed (the one secret behind every note)
-       --import                      ... or take one on stdin
-       --from-wallet                 ... or derive privacypools.com's from your wallet
-  v2 register                        put this address in the Keystore -- required before spending
-  v2 pools                           every asset the Entrypoint takes: minimum, fee, notes
-  v2 balance                         your notes on every chain (or --chain), and what each holds
-  v2 sync                            pull the pool, keystore and ASP events into the cache
-  v2 deposit <asset> <amount>        deposit from your wallet (a token is approved once, without limit)
-  v2 withdraw <asset> <amount|all> <to>   spend privately, through a relayer that pays the gas;
-                                     <to> gets <amount> less its fee
-       --id N                        from account #N (default: the first that can)
-       --relayer URL                 use this relayer instead of 0xbow's
-       --self | --safe SAFE          submit and pay gas yourself, or have a Safe submit it;
-                                     <to> has to be the submitter then, unless the asset is
-                                     wrapped: its router pays <to>, while the pool pays msg.sender
-       --owner ADDR                  with --safe: spend ADDR's notes, not the Safe's
-  v2 ragequit <asset> --id N         take a note back publicly, to the owning address
-  v2 status | trees                  the deployment, and both trees rebuilt from logs
+  v2 setup [circuit...]              download and verify circuits
+  v2 init                            generate a seed
+       --import                      read from stdin
+       --from-wallet                 derive from a wallet signature
+  v2 register                        register keys before spending
+  v2 pools                           list assets, minimums, fees and note counts
+  v2 balance                         list notes and balances
+  v2 sync                            cache chain events
+  v2 deposit <asset> <amount>        deposit (unlimited wallet approval)
+  v2 withdraw <asset> <amount|all> <to>
+                                     withdraw via relayer, fee deducted
+       --id N                        select account #N (default: first eligible)
+       --relayer URL                 override the default relayer
+       --self | --safe SAFE          pay gas directly; <to> must be the sender unless wrapped
+       --owner ADDR                  spend ADDR's notes with --safe
+  v2 ragequit <asset> --id N         public refund to owner
+  v2 status | trees                  show deployment or tree roots
 
-  --chain CHAIN                      ethereum (default), optimism, base, arbitrum or bnb; each
-                                     chain has its own notes; each has a default RPC
-  --max-fee-percent N                on withdraw, refuse a relayer fee above N% (default 1);
-                                     on deposit, how far over the wrapping quote you will go
-                                     (default 0.0001, one part per million)
+  --chain CHAIN                      ethereum (default), optimism, base, arbitrum, bnb
+  --max-fee-percent N                relayer fee cap (1%) or deposit slippage cap (0.0001%)
 
-amounts are human units of what you spend. For a wrapped asset (usdc, usdt) a deposit spends
-the underlying, while the note's value is in the yield vault's shares -- and a share is worth
-more than a dollar, so 10 USDC buys under 10 ppUSDC and falls below the minimum. About
-10.02 usdc is the real floor; the error says so with the number of the day. A withdrawal
-spends the note, so its amount is in shares; the router redeems them and <to> gets the
-underlying (ETH itself for ppETH), at least 99% of what they quote for when it is proven.
-
-A relayer's fee is mostly the gas of the withdrawal, not a share of it, so the 1% default
-refuses the smallest ones; the error says what was asked.
+Wrapped assets: deposit in underlying units, withdraw in shares. Payout is in underlying units.
 
 env: MONEYSURFER_MNEMONIC, MONEYSURFER_RPC, MONEYSURFER_ASP`
 
@@ -1157,7 +1086,7 @@ export async function run(cmd: string, rest: string[], v: Flags, c: Common): Pro
     status: () => status(),
     trees: () => trees(),
   }
-  if (!Object.hasOwn(commands, cmd)) throw new UsageError(`unknown v2 command '${cmd}'\n\n${HELP}`)
+  if (!Object.hasOwn(commands, cmd)) throw new UsageError(`unknown v2 command '${cmd}'. See \`moneysurfer v2 --help\``)
   if (c.owner && cmd !== 'withdraw') throw new UsageError('only withdraw takes --owner')
   await commands[cmd]!()
 }

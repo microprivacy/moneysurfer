@@ -255,10 +255,7 @@ const customUrl = () => rpcOverrideUrl() ?? process.env.MONEYSURFER_RPC
 export function rpcUrl(): string {
   const url = customUrl() ?? deployment().rpc
   if (url) return url
-  throw new UsageError(
-    `no public RPC on ${chainName(selected)} serves the logs a sync reads -- pass --rpc-url, or set\n` +
-      '  MONEYSURFER_RPC, to a provider of your own (Alchemy, QuickNode, NodeReal with a key, ...)',
-  )
+  throw new UsageError(`${chainName(selected)} sync requires --rpc-url or MONEYSURFER_RPC`)
 }
 
 /** The chains a command reads, each with its RPC: --chain's alone, else every one V2 is on. */

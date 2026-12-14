@@ -569,8 +569,7 @@ async function checked(
     if (i !== n) throw new Error(`the ${what} tree is missing leaf ${n} -- delete the cache and re-sync`)
   const tree = new LeanIMT(entries.map(([, leaf]) => leaf))
   const known = await read(net, to, method, tree.root)
-  if (!known)
-    throw new Error(`the ${what} tree we built has root 0x${tree.root.toString(16)}, which the contract does not know`)
+  if (!known) throw new Error(`unknown ${what} root: 0x${tree.root.toString(16)}`)
   return tree
 }
 
@@ -629,7 +628,7 @@ export async function aspSet(net: RpcClient, log?: (s: string) => void): Promise
       const levels = (await res.json()) as string[][]
       const tree = matching(levels[0]!.map(BigInt), root)
       if (!tree) {
-        log?.(`${gw} served ${cid}, but it does not hash to the ASP root -- ignored`)
+        log?.(`Ignoring ${gw}: ASP root mismatch`)
         continue
       }
       save(tree)
@@ -638,17 +637,13 @@ export async function aspSet(net: RpcClient, log?: (s: string) => void): Promise
       // next gateway
     }
   }
-  log?.(`no IPFS gateway served ${cid}; asking the ASP's API instead (it sees your IP, not your notes)`)
+  log?.('IPFS unavailable. Falling back to ASP API (exposes your IP).')
   const url = `${aspApi()}/association-set/leaves?chainId=${chainId()}&entrypoint=${ENTRYPOINT_ADDR}`
   const res = await fetch(url, { signal: AbortSignal.timeout(60_000) })
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`)
   const { leaves } = (await res.json()) as { leaves: string[] }
   const tree = matching(leaves.map(BigInt), root)
-  if (!tree)
-    throw new Error(
-      `the ASP's ${leaves.length} leaves do not hash to the root the registry published ` +
-        `(0x${root.toString(16)}) -- the set is stale or is not this pool's`,
-    )
+  if (!tree) throw new Error(`ASP root mismatch: expected 0x${root.toString(16)}`)
   save(tree)
   return done(tree, url)
 }
@@ -656,8 +651,7 @@ export async function aspSet(net: RpcClient, log?: (s: string) => void): Promise
 /** Where a label sits in the association set. A note is unspendable until it is there. */
 export function aspIndexOf(set: AspSet, lbl: bigint): number {
   const i = set.tree.levels[0]!.indexOf(aspLeaf(lbl))
-  if (i < 0)
-    throw new UsageError(`label 0x${lbl.toString(16)} is not in the association set -- not attested yet, or rejected`)
+  if (i < 0) throw new UsageError(`label 0x${lbl.toString(16)} lacks ASP approval`)
   return i
 }
 

@@ -111,7 +111,7 @@ function mnemonic(): string {
 function saveMnemonic(words: string) {
   mkdirSync(dirname(MNEMONIC_FILE), { recursive: true, mode: 0o700 })
   writeFileSync(MNEMONIC_FILE, `${words}\n`, { mode: 0o600, flag: 'wx' })
-  log(`mnemonic saved to ${MNEMONIC_FILE} -- back it up. It is the only key to every deposit you make.`)
+  log(`Mnemonic saved. Back up ${MNEMONIC_FILE}`)
 }
 
 async function readStdin(): Promise<string> {
@@ -123,7 +123,7 @@ async function readStdin(): Promise<string> {
 }
 
 async function init(o: { import?: boolean; fromWallet?: boolean; chain?: number; sig: SignerOpts }) {
-  if (existsSync(MNEMONIC_FILE)) throw new UsageError(`${MNEMONIC_FILE} exists already -- refusing to replace it`)
+  if (existsSync(MNEMONIC_FILE)) throw new UsageError(`${MNEMONIC_FILE} already exists`)
   if (o.import) {
     const words = await readStdin()
     if (!isMnemonic(words)) throw new UsageError('that is not a valid BIP-39 mnemonic')
@@ -134,12 +134,11 @@ async function init(o: { import?: boolean; fromWallet?: boolean; chain?: number;
     // signature, which must therefore be deterministic -- so ask for two.
     const chainId = o.chain ?? 1
     const signer = await makeSigner(await connect(chainId), chainId, o.sig)
-    log(`asking ${signer.address} to sign the Privacy Pools seed message, twice ...`)
+    log(`Sign the seed message twice with ${signer.address}`)
     const typed = seedTypedData(signer.address)
     const [a, b] = [await signer.signTyped(typed), await signer.signTyped(typed)]
-    if (a !== b) throw new Error('the wallet signed the same message differently twice; it cannot derive a stable seed')
-    saveMnemonic(mnemonicFromSignature(a, signer.address))
-    return log(`this is the account v1.privacypools.com derives for ${signer.address}`)
+    if (a !== b) throw new Error('wallet signatures differ; cannot derive a stable seed')
+    return saveMnemonic(mnemonicFromSignature(a, signer.address))
   }
   const words = generateMnemonic(wordlist, 256)
   saveMnemonic(words)
@@ -153,16 +152,13 @@ async function setup() {
   mkdirSync(ASSETS, { recursive: true })
   for (const [name, want] of Object.entries(ARTIFACTS)) {
     const file = join(ASSETS, name)
-    if (existsSync(file) && bytesToHex(sha256(readFileSync(file))) === want) {
-      log(`have ${name}`)
-      continue
-    }
-    log(`downloading ${name} ...`)
+    if (existsSync(file) && bytesToHex(sha256(readFileSync(file))) === want) continue
+    log(`Downloading ${name}`)
     const res = await fetch(`${ARTIFACT_URL}/${name}`)
     if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`)
     const bytes = new Uint8Array(await res.arrayBuffer())
     const got = bytesToHex(sha256(bytes))
-    if (got !== want) throw new Error(`${name}: sha256 ${got} does not match the pinned ${want} -- refusing it`)
+    if (got !== want) throw new Error(`${name}: SHA-256 mismatch (got ${got}, expected ${want})`)
     writeFileSync(file, bytes)
   }
 }
@@ -236,7 +232,7 @@ async function balance(chain?: number, allChains = false) {
       }
     }
   }
-  if (!found) log('no deposits found for this mnemonic')
+  if (!found) log('No deposits found')
 }
 
 async function syncCmd(chain?: number) {
@@ -273,10 +269,10 @@ async function allow(net: RpcClient, signer: Signer, p: Pool, amount: bigint) {
   const approve = (value: bigint) =>
     signer.send({ to: p.asset, data: ERC20.approve.encodeInput({ spender: p.entrypoint, value }) })
   if (await needsReset(net, signer.address, p, allowance, UNLIMITED)) {
-    log(`reset the old allowance: ${await approve(0n)}`)
+    log(`Allowance reset: ${await approve(0n)}`)
   }
-  log(`approving the Entrypoint to take any amount of ${p.symbol}, once, so later deposits skip this`)
-  log(`approved: ${await approve(UNLIMITED)}`)
+  log(`Approving unlimited ${p.symbol}`)
+  log(`Approved: ${await approve(UNLIMITED)}`)
 }
 
 /**
@@ -287,9 +283,7 @@ async function allow(net: RpcClient, signer: Signer, p: Pool, amount: bigint) {
 function spendNonce(q: SafeQueue, a: Account): bigint {
   const same = queuedWith(q, nullifierHash(a.note.secrets))
   if (same) {
-    log(
-      `account #${a.index + 1n} has a proposal waiting at nonce ${same.nonce} already; both spend the account, so whichever the owners execute first leaves the other to revert -- reject that one in the Safe app to clear its nonce`,
-    )
+    log(`Conflict: nonce ${same.nonce} also spends #${a.index + 1n}. Reject one proposal.`)
   }
   return nextNonce(q)
 }
@@ -321,7 +315,7 @@ async function proposeDeposit(
     }
   }
   calls.push(call)
-  log(`proposing it to Safe ${safe} as ${signer.address}${calls.length > 1 ? ', batched with the approval' : ''}`)
+  log(`Proposing deposit${calls.length > 1 ? ' + approval' : ''} to Safe ${safe}`)
   const nonce = nextNonce(queue)
   const proposed = await proposeSafeTx({
     net,
@@ -331,10 +325,9 @@ async function proposeDeposit(
     call: calls.length > 1 ? batch(calls) : call,
     nonce,
   })
-  log(`proposed ${proposed.safeTxHash} at nonce ${nonce}; the owners confirm and execute it at ${proposed.queue}`)
-  log(
-    `  it becomes account #${index + 1n} when executed. Until then a deposit into ${p.key} made outside this Safe would take the same number, and whichever lands second reverts`,
-  )
+  log(`Proposed (nonce ${nonce}): ${proposed.safeTxHash}`)
+  log(proposed.queue)
+  log(`Avoid other ${p.key} deposits until #${index + 1n} executes.`)
 }
 
 async function deposit(
@@ -379,10 +372,8 @@ async function deposit(
   while (await taken(pre)) pre = precommitment(depositSecrets(k, scope, ++index))
 
   const fee = (amount * cfg.vettingFeeBPS) / 10_000n
-  log(`depositing ${amountOf(p, amount)} into ${where} from ${from}`)
-  log(
-    `  the pool keeps ${amountOf(p, amount - fee)} after the ${Number(cfg.vettingFeeBPS) / 100}% vetting fee; account #${index + 1n}`,
-  )
+  log(`Depositing ${amountOf(p, amount)} into ${where} #${index + 1n} from ${from}`)
+  if (fee > 0n) log(`Net: ${amountOf(p, amount - fee)} after ${Number(cfg.vettingFeeBPS) / 100}% fee`)
   const data = token
     ? TOKEN_DEPOSIT.encodeInput({ _asset: p.asset, _value: amount, _precommitment: pre })
     : ENTRYPOINT.deposit.encodeInput(pre)
@@ -396,19 +387,19 @@ async function deposit(
   try {
     await net.estimateGas({ from: signer.address, to: p.entrypoint, value: `0x${value.toString(16)}`, data: hex(data) })
   } catch (e) {
-    throw new UsageError(`the deposit would fail, nothing was deposited: ${(e as Error).message}`)
+    throw new UsageError(`deposit simulation failed: ${(e as Error).message}`)
   }
   let tx: string
   try {
     tx = await signer.send({ to: p.entrypoint, value, data })
   } catch (e) {
     throw new Error(
-      `deposit failed or unconfirmed: ${(e as Error).message}\n  check with \`moneysurfer balance --chain ${chainName(chainId).toLowerCase()}\` before trying again`,
+      `deposit failed or unconfirmed: ${(e as Error).message}\nCheck \`moneysurfer balance --chain ${chainName(chainId).toLowerCase()}\` before retrying.`,
     )
   }
-  log(`deposited: ${tx}`)
+  log(`Deposited: ${tx}`)
   const d = (await syncPool(net, p)).deposits.find((x) => x.precommitment === pre)
-  if (d) log(`label ${shortLabel(d.label)}: the ASP reviews it before it can be withdrawn privately (up to 7 days)`)
+  if (d) log(`Label: ${shortLabel(d.label)}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -429,8 +420,7 @@ function pickAccount(accounts: Account[], asp: AspSet, amount: bigint | 'all', i
     const a = accounts.find((x) => String(Number(x.index) + 1) === id.replace(/^#/, ''))
     if (!a) throw new UsageError(`no account #${id} (see: moneysurfer balance)`)
     if (!spendable(a)) throw new UsageError(`account #${id} has nothing left to withdraw`)
-    if (!asp.labels.has(a.label))
-      throw new UsageError(`account #${id} is not approved by the ASP (yet) -- wait, or ragequit`)
+    if (!asp.labels.has(a.label)) throw new UsageError(`account #${id} lacks ASP approval; wait or ragequit`)
     return a
   }
   const a = accounts.find(
@@ -472,9 +462,7 @@ async function pickRelayer(urls: string[], p: Pool, value: bigint, capBPS: bigin
       refused.push(`${base}: ${(e as Error).message.replace(`${base}/`, '')}`)
     }
   }
-  throw new UsageError(
-    `no relayer takes this withdrawal:\n  ${refused.join('\n  ')}\n  raise --max-fee-percent, name one with --relayer, or pay the gas with --self`,
-  )
+  throw new UsageError(`no available relayer:\n  ${refused.join('\n  ')}`)
 }
 
 const postJson = async (url: string, body: unknown) => {
@@ -537,9 +525,10 @@ async function withdraw(
   const relayer = quote?.base
   const feeRecipient = quote?.feeRecipient ?? recipient
   const feeBPS = quote?.feeBPS ?? 0n
-  if (quote) log(`relayer ${quote.base}: fee ${Number(feeBPS) / 100}% to ${feeRecipient}`)
+  if (quote) log(`Relayer: ${quote.base} (${Number(feeBPS) / 100}% fee)`)
   const fee = (value * feeBPS) / 10_000n
-  log(`withdrawing ${amountOf(p, value)} from account #${a.index + 1n}: ${amountOf(p, value - fee)} to ${recipient}`)
+  log(`Withdrawing ${amountOf(p, value)} from #${a.index + 1n} to ${recipient}`)
+  if (fee > 0n) log(`Net: ${amountOf(p, value - fee)}`)
 
   // The proof: the note is in the pool's state tree, its label in the ASP's set.
   const state = await stateTree(net, p, ev)
@@ -551,7 +540,7 @@ async function withdraw(
   const pad = (xs: bigint[]) => [...xs, ...Array<bigint>(32 - xs.length).fill(0n)]
   const data = relayData(recipient, feeRecipient, feeBPS)
   const next = withdrawalSecrets(masterKeys(mnemonic()), a.label, BigInt(a.withdrawals.length))
-  log(`proving on ${o.threads} threads ...`)
+  log('Generating proof')
   const proof = await prove(
     'withdraw',
     {
@@ -585,14 +574,14 @@ async function withdraw(
     to: p.entrypoint,
     data: hex(calldata),
   })
-  if (!sim.success) throw new Error(`the withdrawal would revert: ${sim.reason}`)
-  log('simulated: the Entrypoint accepts it')
+  if (!sim.success) throw new Error(`withdrawal would revert: ${sim.reason}`)
   if (o.dryRun) {
+    log('Simulation passed')
     out(JSON.stringify({ entrypoint: p.entrypoint, recipient, fee: String(fee), calldata: hex(calldata) }, null, 2))
     return
   }
   if (o.safe && nonce !== undefined) {
-    log(`proposing to Safe ${o.safe} as ${signer!.address}`)
+    log(`Proposing withdrawal to Safe ${o.safe}`)
     const proposed = await proposeSafeTx({
       net,
       chainId,
@@ -601,15 +590,14 @@ async function withdraw(
       call: { to: p.entrypoint, value: 0n, data: calldata },
       nonce,
     })
-    log(`proposed ${proposed.safeTxHash} at nonce ${nonce}; the owners confirm and execute it at ${proposed.queue}`)
-    log(
-      "  execute it soon: the proof holds only while the ASP root it names is the Entrypoint's latest, and its state root\n" +
-        "  one of the pool's last 64. If either moves on first, the execution reverts, nothing lost -- propose again",
-    )
+    log(`Proposed (nonce ${nonce}): ${proposed.safeTxHash}`)
+    log(proposed.queue)
+    log('Execute soon. Repropose if the proof expires.')
     return
   }
 
   const spent = nullifierHash(a.note.secrets)
+  let sent: string | undefined
   if (relayer) {
     const reply = await postJson(`${relayer}/request`, {
       withdrawal: { processooor: p.entrypoint, data: hex(data) },
@@ -618,14 +606,16 @@ async function withdraw(
       scope: String(scope),
       chainId,
     })
-    log(`relayer accepted${reply.txHash ? `: ${reply.txHash}` : ''} -- waiting for the chain`)
+    sent = typeof reply.txHash === 'string' ? reply.txHash : undefined
+    log(sent ? `Pending: ${sent}` : 'Withdrawal pending')
   } else {
-    log(`submitting from ${signer!.address} -- this links that address to the withdrawal`)
+    log(`Public sender: ${signer!.address}`)
     try {
-      log(`sent: ${await signer!.send({ to: p.entrypoint, data: calldata })}`)
+      sent = await signer!.send({ to: p.entrypoint, data: calldata })
+      log(`Sent: ${sent}`)
     } catch (e) {
       throw new Error(
-        `withdrawal failed or unconfirmed: ${(e as Error).message}\n  check with \`moneysurfer balance\` before trying again`,
+        `withdrawal failed or unconfirmed: ${(e as Error).message}\nCheck \`moneysurfer balance\` before retrying.`,
       )
     }
   }
@@ -633,10 +623,10 @@ async function withdraw(
   for (const deadline = Date.now() + 15 * 60_000; Date.now() < deadline; await sleep(4000)) {
     if (await read(net, p.address, POOL.nullifierHashes, spent)) {
       const w = (await syncPool(net, p)).withdrawals.find((x) => x.spentNullifier === spent)
-      return log(`withdrawn${w ? `: ${w.tx}` : ''}`)
+      return log(w && w.tx !== sent ? `Withdrawn: ${w.tx}` : 'Withdrawn')
     }
   }
-  throw new Error('not confirmed within 15 minutes -- check `moneysurfer balance` before trying again')
+  throw new Error('unconfirmed after 15 min. Check `moneysurfer balance` before retrying.')
 }
 
 // ---------------------------------------------------------------------------
@@ -656,11 +646,10 @@ async function ragequit(
   const queue = o.safe ? await safeQueue(net, chainId, o.safe) : undefined
   const depositor = addr.addChecksum(await read(net, p.address, POOL.depositors, a.label))
   if (depositor.toLowerCase() !== (o.safe ?? signer.address).toLowerCase()) {
-    throw new UsageError(
-      `only the depositing address ${depositor} can ragequit this account${o.safe ? '' : ` -- if that is a Safe, pass --safe ${depositor}`}`,
-    )
+    throw new UsageError(`ragequit requires depositor ${depositor}${o.safe ? '' : ' (use --safe for a Safe)'}`)
   }
-  log(`proving on ${o.threads} threads ...`)
+  log(`Public ragequit: ${amountOf(p, a.note.value)} to ${depositor}`)
+  log('Generating proof')
   const proof = await prove(
     'commitment',
     { value: a.note.value, label: a.label, nullifier: a.note.secrets.nullifier, secret: a.note.secrets.secret },
@@ -668,9 +657,6 @@ async function ragequit(
   )
   const data = POOL.ragequit.encodeInput(solidityProof(proof) as never)
   if (o.safe && queue) {
-    log(
-      `proposing to Safe ${o.safe} as ${signer.address}: ${amountOf(p, a.note.value)} back to the Safe -- this is public`,
-    )
     const nonce = spendNonce(queue, a)
     const proposed = await proposeSafeTx({
       net,
@@ -680,18 +666,16 @@ async function ragequit(
       call: { to: p.address, value: 0n, data },
       nonce,
     })
-    return log(
-      `proposed ${proposed.safeTxHash} at nonce ${nonce}; the owners confirm and execute it at ${proposed.queue}`,
-    )
+    log(`Proposed (nonce ${nonce}): ${proposed.safeTxHash}`)
+    return log(proposed.queue)
   }
   const sim = await net.dryRun({ from: signer.address, to: p.address, data: hex(data) })
   if (!sim.success) throw new Error(`the ragequit would revert: ${sim.reason}`)
-  log(`ragequitting ${amountOf(p, a.note.value)} back to ${signer.address} -- this is public`)
   try {
-    log(`ragequit: ${await signer.send({ to: p.address, data })}`)
+    log(`Ragequit: ${await signer.send({ to: p.address, data })}`)
   } catch (e) {
     throw new Error(
-      `ragequit failed or unconfirmed: ${(e as Error).message}\n  check with \`moneysurfer balance\` before trying again`,
+      `ragequit failed or unconfirmed: ${(e as Error).message}\nCheck \`moneysurfer balance\` before retrying.`,
     )
   }
 }
@@ -699,21 +683,19 @@ async function ragequit(
 // ---------------------------------------------------------------------------
 export const HELP: string = `moneysurfer v1 -- Privacy Pools V1 from the command line
 
-  setup                              fetch the circuits, check their pinned sha256
-  init                               make a new mnemonic (the one secret behind every note)
-       --import                      ... or take one on stdin
-       --from-wallet                 ... or derive v1.privacypools.com's from your wallet's signature
-  pools                              every pool the Entrypoints registered: minimum deposit, fee, size
-  balance                            your accounts on every chain (or --chain), and what each holds
-  sync                               pull every pool's events into the cache
-  deposit <pool> <amount>            deposit from your wallet (a token is approved once, without limit)
-  withdraw <pool> <amount|all> <to>  withdraw privately, through a relayer by default
-       --id N                        from account #N (default: the first that can)
-       --relayer URL | --self        a relayer of your choosing, or submit and pay gas yourself
-       --safe SAFE                   ... or have that Safe submit it (see below)
-       --max-fee-percent N           refuse a relayer fee above N% (default 1)
-       --dry-run                     prove and simulate, but send nothing
-  ragequit <pool> --id N             take an account back publicly, to the depositing address
+  setup                              download and verify circuits
+  init                               generate a mnemonic
+       --import                      read from stdin
+       --from-wallet                 derive from a wallet signature
+  pools                              list pools, minimums, fees and sizes
+  balance                            list accounts and balances
+  sync                               cache pool events
+  deposit <pool> <amount>            deposit (unlimited wallet approval)
+  withdraw <pool> <amount|all> <to>  withdraw via relayer by default
+       --id N                        select account #N (default: first eligible)
+       --relayer URL | --self        choose a relayer or pay gas yourself
+       --max-fee-percent N           relayer fee cap (default: 1%)
+  ragequit <pool> --id N             public refund to depositor
 
   --chain NAME                       ethereum (default), optimism, arbitrum
 
@@ -744,6 +726,6 @@ export async function run(cmd: string, rest: string[], v: Flags, c: Common): Pro
       }),
     ragequit: () => ragequit(rest[0], chain ?? 1, { ...c.sig, id: v.id, threads: c.threads, safe: c.safe }),
   }
-  if (!Object.hasOwn(commands, cmd)) throw new UsageError(`unknown v1 command '${cmd}'\n\n${HELP}`)
+  if (!Object.hasOwn(commands, cmd)) throw new UsageError(`unknown v1 command '${cmd}'. See \`moneysurfer v1 --help\``)
   await commands[cmd]!()
 }

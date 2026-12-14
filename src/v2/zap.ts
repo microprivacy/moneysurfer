@@ -270,18 +270,10 @@ export function explainRouterRevert(data: string | undefined, underlyingSymbol: 
   if (!name) return undefined
   if (selector === '0x46314e2c') {
     const [needed, cap] = [word(data, 0), word(data, 1)]
-    return (
-      `the router would have spent ${needed} of ${underlyingSymbol} (base units) but was capped at ${cap}: ` +
-      'the share price moved between the quote and the call. Raise --max-fee-percent, or try again -- ' +
-      'nothing was spent'
-    )
+    return `slippage: needed ${needed} of ${underlyingSymbol} (base units), capped at ${cap}; nothing was spent`
   }
   if (selector === '0xf58dc788') {
-    return (
-      'PPRouter_SharesStranded: the router minted the shares but the Entrypoint did not take them, ' +
-      'so it refused to strand them. The deposit did not happen; check that the asset is still ' +
-      'enabled and that the proof is for this exact value'
-    )
+    return 'PPRouter_SharesStranded: Entrypoint rejected shares. Check asset status and proof amount.'
   }
   return name
 }
@@ -293,9 +285,9 @@ export async function assertRouter(net: RpcClient, router: string, vault: string
     read(net, router, ROUTER.ENTRYPOINT),
   ])
   if (gotVault.toLowerCase() !== vault.toLowerCase()) {
-    throw new UsageError(`router ${router} wraps into ${gotVault}, not ${vault} -- refusing to use it`)
+    throw new UsageError(`router ${router} wraps into ${gotVault}, not ${vault}`)
   }
   if (gotEntrypoint.toLowerCase() !== entrypoint.toLowerCase()) {
-    throw new UsageError(`router ${router} deposits into ${gotEntrypoint}, not ${entrypoint} -- refusing to use it`)
+    throw new UsageError(`router ${router} deposits into ${gotEntrypoint}, not ${entrypoint}`)
   }
 }
