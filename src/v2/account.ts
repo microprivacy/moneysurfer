@@ -22,7 +22,8 @@
  * the keys the seed derives. Change the address and you change every note
  * hash, so `balance` needs to be told which address it is looking for.
  */
-import type { Deposit, PoolEvents, Ragequit, Transact } from './chain.ts'
+import { hexToBytes } from '@noble/hashes/utils.js'
+import type { At, Deposit, PoolEvents, Ragequit, Transact } from './chain.ts'
 import {
   changeSecret,
   commitment as commitmentOf,
@@ -33,6 +34,7 @@ import {
   nullifier as nullifierOf,
   precommitment,
 } from './crypto.ts'
+import { openNote } from './deposit.ts'
 
 /** Unused deposit indices in a row that end the search -- V1's number. */
 const MISSES = 10
@@ -63,6 +65,9 @@ export type Account = {
 }
 
 export const spendable = (a: Account) => a.note.value > 0n && !a.ragequit && !a.lost
+
+/** The event that put the live note in the pool: the last spend of the lineage, or its deposit. */
+export const madeBy = (a: Account): At => a.spends.at(-1) ?? a.deposit
 
 /** The commitment a note would have, from the parts the seed and the chain supply. */
 export const noteCommitment = (owner: string, n: Omit<Note, 'commitment' | 'child'>) =>
@@ -141,13 +146,20 @@ function follow(
     const t = ev.transacts.find((x) => x.nullifiers.includes(spent))
     if (!t) break
     spends.push(t)
-    // Our own spends leave exactly one change note, so its value is settled by
-    // the event: everything that went in, less what was unshielded. A spend
-    // with several outputs was not made by this client and cannot be followed.
+    // A withdrawal leaves one change note, whose value the event settles:
+    // everything that went in, less what was unshielded. A transfer also pays
+    // a note to someone else, and only the change note sealed to our own
+    // viewing key in the same transaction says how much stayed. Either way the
+    // commitment has to come out as one the pool inserted.
     const noteSecret = changeSecret(rootSecret, label, BigInt(child))
-    const value = note.value - t.amountOut
+    const sealed = () =>
+      ev.notes
+        .filter((n) => n.tx === t.tx)
+        .map((n) => openNote(keys.viewingPrivateKey, hexToBytes(n.ciphertext.replace(/^0x/, ''))))
+        .find((p) => p?.noteSecret === noteSecret && p.label === label)
+    const value = t.commitments.length === 1 ? note.value - t.amountOut : (sealed()?.value ?? -1n)
     const guess = noteCommitment(owner, { noteSecret, tokenId, value, label })
-    if (!t.commitments.includes(guess)) {
+    if (value < 0n || !t.commitments.includes(guess)) {
       lost =
         `the spend in ${t.tx} left change this seed does not derive -- it was made by another client, ` +
         'or from several notes at once. The note below is the last one this client can account for'

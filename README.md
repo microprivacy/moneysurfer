@@ -14,6 +14,7 @@ moneysurfer [v1|v2] <command> ...
 - V2: every deposit tells the ASP its amount and secret, encrypted so only the ASP can read
   it. privacypools.com does the same: it is how the ASP approves deposits
 - Withdraw via a relayer, yourself, or a Safe; ragequit if unapproved
+- V2: transfer privately to another registered account, through a relayer
 - Local prover in pure JS, everything simulated before sending
 - Sign with Frame, a private key or a keystore
 - Minimal and security audited dependencies, bundled in: an install adds one package
@@ -63,6 +64,17 @@ moneysurfer v2 register            # a Keystore leaf; required before spending
 moneysurfer v2 pools
 moneysurfer v2 deposit usdc 10.02
 moneysurfer v2 withdraw ppusdc 5 0xRecipient
+```
+
+`transfer` pays another registered account a note inside the pool, as the app's Send does.
+The note is sealed to the viewing key the recipient put in the Keystore, the change stays
+yours as a new note, and only the relayer's fee leaves the pool. An address that has not
+registered on that chain is refused. It proves with `transact_1x2`, which `setup` does not
+fetch by default. `balance` does not list notes sent to you yet; the app finds them.
+
+```sh
+moneysurfer v2 setup transact_1x2
+moneysurfer v2 transfer ppeth 0.1 0xRecipient
 ```
 
 `--chain optimism`, `base`, `arbitrum` or `bnb` uses that chain, with a seed's notes kept

@@ -341,6 +341,8 @@ type Log = {
   blockNumber: string
   transactionHash: string
   logIndex: string
+  /** the block's time, which most providers now put on every log */
+  blockTimestamp?: string
 }
 const hexNum = (n: number) => `0x${n.toString(16)}`
 
@@ -413,7 +415,12 @@ function writeCache(file: string, json: string) {
 // ---------------------------------------------------------------------------
 // The pool's events
 // ---------------------------------------------------------------------------
-type At = { block: number; tx: string }
+/**
+ * Where an event happened. `time` is the block's timestamp when the provider
+ * sent it with the log: it is the time the pool put in a note's leaf, so a
+ * spend can rebuild that leaf without asking the pool about the commitment.
+ */
+export type At = { block: number; tx: string; time?: bigint }
 export type Deposit = At & { commitment: bigint; tokenId: string; value: bigint }
 export type Ragequit = At & {
   ragequitter: string
@@ -520,7 +527,11 @@ function addEvent(
   keystoreLeaves: Map<number, bigint>,
   aspRoots: Set<bigint>,
 ) {
-  const at = { block: Number(l.blockNumber), tx: l.transactionHash }
+  const at: At = {
+    block: Number(l.blockNumber),
+    tx: l.transactionHash,
+    ...(l.blockTimestamp && { time: BigInt(l.blockTimestamp) }),
+  }
   const [topic] = l.topics
   if (topic === TOPIC.LeavesInserted) {
     const e = POOL_EVENTS.LeavesInserted.decode(l.topics, l.data)

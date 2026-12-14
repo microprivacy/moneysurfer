@@ -48,6 +48,15 @@ test('a deposit commitment becomes the leaf the pool inserted', () => {
   assert.equal(commitmentLeaf(n(commitment), n(timestamp)), n(leaf))
 })
 
+test("the block time on a provider's log is the time in the leaf", () => {
+  // mainnet 0xbf2fb34c...afb2: the Deposited commitment and the one leaf its
+  // LeavesInserted carries, both with blockTimestamp 0x6b16c5db on the log --
+  // so a spend rebuilds its leaf from the sync, without asking the pool
+  const commitment = 0x14cf6f77a409bf8b139e88fe5a025b3edc4daaaf851c0cc45e15df3becb0c1d4n
+  const leaf = 0x23677a2d25cb5fb2015c1038ca628311d836a81a6d3a93e0d2337c2429b04f7fn
+  assert.equal(commitmentLeaf(commitment, 0x6b16c5dbn), leaf)
+})
+
 test('a deposit context is keccak256(abi.encode(noteData)) mod r', () => {
   const { hint, ciphertext, context } = v.deposit
   assert.equal(depositContext(hint, Buffer.from(ciphertext.slice(2), 'hex')), n(context))

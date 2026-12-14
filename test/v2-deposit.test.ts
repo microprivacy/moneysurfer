@@ -23,7 +23,7 @@ import { decodeOpening, KEY_BYTES, unseal } from '../src/v2/asp.ts'
 import { ENTRYPOINT, ENTRYPOINT_ABI } from '../src/v2/chain.ts'
 import { NATIVE } from '../src/v2/config.ts'
 import { depositContext, generateSecret, noteAddressHash } from '../src/v2/crypto.ts'
-import { buildDeposit, msgValue, NO_NOTE, queuedDeposits, selfNote } from '../src/v2/deposit.ts'
+import { buildDeposit, msgValue, NO_NOTE, openNote, queuedDeposits, sealedNote } from '../src/v2/deposit.ts'
 import { ROUTER } from '../src/v2/zap.ts'
 
 type Vectors = {
@@ -158,11 +158,11 @@ test('a deposit waiting in a Safe queue is read back off its proof, batched or n
 
 const PP_ETH = '0x66051920D25af4E3596A8a46309F4D045F9D83B7'
 
-test('a self note opens with the viewing key to the RLP the SDK writes, at the 196 bytes a transact note has', () => {
+test('a sealed note opens with the viewing key to the RLP the SDK writes, at the 196 bytes a transact note has', () => {
   const viewing = x25519.keygen()
   const n = { noteSecret: generateSecret(), value: 1_091_868_775_187_136n, tokenId: PP_ETH, label: generateSecret() }
-  const a = selfNote(viewing.publicKey, n)
-  const b = selfNote(viewing.publicKey, n)
+  const a = sealedNote(viewing.publicKey, n)
+  const b = sealedNote(viewing.publicKey, n)
   assert.equal(a.ciphertext.length, 196)
   assert.notEqual(a.hint, b.hint)
   assert.notEqual(bytesToHex(a.ciphertext), bytesToHex(b.ciphertext))
@@ -178,4 +178,14 @@ test('a self note opens with the viewing key to the RLP the SDK writes, at the 1
       n.label.toString(16).padStart(64, '0'),
     ],
   )
+})
+
+test('a sealed note reads back for its own key, and for no other', () => {
+  const mine = x25519.keygen()
+  const theirs = x25519.keygen()
+  const n = { noteSecret: generateSecret(), value: 0n, tokenId: PP_ETH, label: generateSecret() }
+  const note = sealedNote(mine.publicKey, n)
+  assert.deepEqual(openNote(mine.secretKey, note.ciphertext), { ...n, tokenId: PP_ETH.toLowerCase() })
+  assert.equal(openNote(theirs.secretKey, note.ciphertext), undefined)
+  assert.equal(openNote(mine.secretKey, new Uint8Array(40)), undefined)
 })

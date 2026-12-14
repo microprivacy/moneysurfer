@@ -20,6 +20,11 @@
  * Unlike V1's, the quote has to name the recipient: it is in the routing the
  * relayer signs. So the relayer learns where the money goes -- never where it
  * came from.
+ *
+ * A private transfer takes the same two steps on `/transfer` routes, and the
+ * relayer learns less: the quote names only the asset, and the relay carries
+ * the proof and the sealed notes. It submits `PoolVault.transact` from its own
+ * signer, which the proof names as the processor and the pool pays the fee to.
  */
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { createContract } from 'micro-eth-signer/abi.js'
@@ -172,6 +177,69 @@ export function wireProof(p: Proof) {
     pi_c: s.pi_c.map(h),
     publicSignals: p.publicSignals.map(h),
   }
+}
+
+export type TransferQuote = {
+  /** what leaves the pool: the transact's `amountOut`, paid to the processor */
+  feeAmount: bigint
+  /** the relayer's own signer: it calls PoolVault.transact itself, so the proof names it */
+  processor: string
+  /** the fee split it signed, bound in the proof's context and read by nobody else */
+  data: Uint8Array
+  /** unix ms after which the relayer refuses the commitment */
+  expiration: number
+  /** the signed commitment, handed back verbatim with the relay request */
+  commitment: Record<string, unknown>
+}
+
+/**
+ * A committed quote for a private transfer, `POST /v1/quote/evm/{chain}/transfer`.
+ * It names the asset and nothing else: not the amount, not the recipient. The
+ * relayer's fee is the only thing that leaves the pool, as `amountOut`, and
+ * the pool pays it to whoever submits -- which must be the processor the proof
+ * names, so that has to be the signer the relayer's details name.
+ */
+export async function transferQuote(base: string, asset: string, relayerAddress: string): Promise<TransferQuote> {
+  const q = (await request(`${base}/v1/quote/${CHAIN_TYPE}/${chainId()}/transfer`, { asset, commit: true })) as {
+    feeAmount: string
+    processor?: string
+    feeCommitment?: Record<string, unknown> & { asset: string; data: string; expiration: number; feeAmount: string }
+  }
+  const c = q.feeCommitment
+  if (!c) throw new Error('its transfer quote carries no fee commitment')
+  const feeAmount = BigInt(q.feeAmount)
+  const wrong = [
+    q.processor?.toLowerCase() !== relayerAddress.toLowerCase() &&
+      `it would submit as ${q.processor}, while its details name ${relayerAddress}`,
+    c.asset.toLowerCase() !== asset.toLowerCase() && `the fee is in ${c.asset}, not ${asset}`,
+    BigInt(c.feeAmount) !== feeAmount && `it signed a fee of ${c.feeAmount} while quoting ${feeAmount}`,
+    feeAmount === 0n && 'it quotes no fee, and the relay refuses a transfer that pays none',
+  ].filter(Boolean)
+  if (wrong.length) throw new Error(`its quote is not what was asked for: ${wrong.join('; ')}`)
+  return {
+    feeAmount,
+    processor: q.processor!,
+    data: hexToBytes(c.data.replace(/^0x/, '')),
+    expiration: Number(c.expiration),
+    commitment: c,
+  }
+}
+
+/** Hand a proven transfer to the relayer; it answers with the transaction it sent. */
+export async function relayTransfer(
+  base: string,
+  o: { quote: TransferQuote; proof: Proof; notes: { hint: string; ciphertext: Uint8Array }[]; inputs: number },
+): Promise<string> {
+  const reply = await request(`${base}/v1/relay/${CHAIN_TYPE}/${chainId()}/transfer`, {
+    signedFeeCommitment: o.quote.commitment,
+    proof: wireProof(o.proof),
+    noteData: o.notes.map((n) => ({ hint: n.hint, data: `0x${bytesToHex(n.ciphertext)}` })),
+    inputNullifierNumber: o.inputs,
+    outputCommitmentNumber: o.notes.length,
+  })
+  if (typeof reply.txHash !== 'string')
+    throw new Error(`the relayer answered without a transaction: ${JSON.stringify(reply)}`)
+  return reply.txHash
 }
 
 /**

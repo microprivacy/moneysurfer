@@ -15,7 +15,8 @@
  *  - **the Keystore.** An account must be registered before it can spend.
  *    V1 has no equivalent, so `register` is a command V2 adds.
  *  - **`transact`, not `withdraw`.** A private spend is an N-in/M-out
- *    joinsplit; `withdraw` is that with one unshielded output.
+ *    joinsplit; `withdraw` is that with one unshielded output, and
+ *    `transfer`, which V1 cannot do, is that with two shielded ones.
  *  - **wrapped assets.** USDC and USDT are disabled at the Entrypoint and
  *    reach the vault as yield-vault shares through a PPRouter (zap.ts).
  */
@@ -32,7 +33,7 @@ import { assertChain, read, rpc } from '../shared/rpc.ts'
 import { batch, nextNonce, prepareSafeTx, proposeSafeTx, queuedWith, type SafeCall, safeQueue } from '../shared/safe.ts'
 import { makeSigner, type Signer, signerAddress } from '../shared/signer.ts'
 import { markUsed, usedOf } from '../shared/used.ts'
-import { type Account, recover, spendable } from './account.ts'
+import { type Account, madeBy, recover, spendable } from './account.ts'
 import { builtFrom, current, fetchArtifact, have, pinned, verificationKey } from './artifacts.ts'
 import {
   ASP,
@@ -79,7 +80,9 @@ import {
   commitment as commitmentOf,
   depositSecrets,
   deriveKeys,
+  generateSecret,
   type Keys,
+  type LeanIMT,
   label as labelOf,
   noteAddressHash,
   nullifier as nullifierOf,
@@ -90,10 +93,20 @@ import {
   secretDerivationTypedData,
   transactContext,
 } from './crypto.ts'
-import { buildDeposit, type NoteData, queuedDeposits, selfNote } from './deposit.ts'
+import { buildDeposit, type NoteData, queuedDeposits, sealedNote } from './deposit.ts'
 import { ragequit as ragequitWitness, transact as transactWitness } from './notes.ts'
 import { type Proof, prove, solidityProof } from './prover.ts'
-import { type Details, type Quote, quoteGross, RELAY, relay, details as relayerDetails } from './relayer.ts'
+import {
+  type Details,
+  type Quote,
+  quoteGross,
+  RELAY,
+  relay,
+  details as relayerDetails,
+  relayTransfer,
+  type TransferQuote,
+  transferQuote,
+} from './relayer.ts'
 import { assertRouter, explainRouterRevert, HEADROOM_PPM, quote, ROUTER, redeemQuote, sharesFor } from './zap.ts'
 
 const log = (s: string) => process.stderr.write(`${s}\n`)
@@ -702,7 +715,7 @@ function pickNote(accounts: Account[], amount: bigint | 'all', id?: string): Acc
 type Relayed = { base: string; details: Details; quote: Quote }
 
 /** Why a quote is too dear, if it is: above the asset's own cap, or above --max-fee-percent of `gross`. */
-function tooDear(asset: Asset, q: Quote, gross: bigint, maxPercent: number): string | undefined {
+function tooDear(asset: Asset, q: { feeAmount: bigint }, gross: bigint, maxPercent: number): string | undefined {
   const asks = `asks ${amountOf(asset, q.feeAmount)} (${Number((q.feeAmount * 1_000_000n) / gross) / 10_000}%)`
   if (asset.maxRelayFee > 0n && q.feeAmount > asset.maxRelayFee)
     return `${asks}, above the pool's cap of ${amountOf(asset, asset.maxRelayFee)}`
@@ -837,7 +850,7 @@ async function withdraw(
       value: a.note.value - amountOut,
       label: a.label,
     }
-    const notes = [selfNote(keys.viewingPublicKey, { ...change, tokenId: asset.tokenId })]
+    const notes = [sealedNote(keys.viewingPublicKey, { ...change, tokenId: asset.tokenId })]
     log(`proving ${transactCircuit(1, 1)} on ${c.threads} threads ...`)
     const t = transactWitness(
       { owner, privateNullifyingKey: keys.privateNullifyingKey, privateRevocableKey: keys.privateRevocableKey },
@@ -964,6 +977,229 @@ async function withdraw(
   throw new Error('not confirmed within 15 minutes -- check `moneysurfer v2 balance` before trying again')
 }
 
+// ---------------------------------------------------------------------------
+// transfer -- a transact that pays another account a note, inside the pool
+// ---------------------------------------------------------------------------
+type TransferRelayed = { base: string; details: Details; quote: TransferQuote }
+
+/** The first relayer that relays private transfers of this asset on this chain. */
+async function pickTransferRelayer(urls: string[], asset: Asset): Promise<TransferRelayed> {
+  const refused: string[] = []
+  for (const url of urls) {
+    const base = url.replace(/\/$/, '')
+    try {
+      const d = await relayerDetails(base)
+      if (!d.assets.has(asset.tokenId.toLowerCase())) {
+        refused.push(`${base}: does not relay ${asset.symbol} on ${chainName(chainId())}`)
+        continue
+      }
+      return { base, details: d, quote: await transferQuote(base, asset.tokenId, d.relayerAddress) }
+    } catch (e) {
+      refused.push(`${base}: ${(e as Error).message}`)
+    }
+  }
+  throw new UsageError(`no relayer takes this transfer:\n  ${refused.join('\n  ')}\n  name one with --relayer`)
+}
+
+/**
+ * When the pool inserted the live note: the time its leaf carries. Asking the
+ * pool for it names the commitment to the RPC just before the note moves, so
+ * it is read off the event that made the note instead -- most providers send
+ * the block time with every log -- or else off that block's header, which
+ * names a block and not a note. Either way the leaf has to be in the tree.
+ */
+async function insertedAt(net: RpcClient, a: Account, state: LeanIMT): Promise<bigint> {
+  const made = madeBy(a)
+  const time =
+    made.time ??
+    BigInt(
+      ((await net.call('eth_getBlockByNumber', `0x${made.block.toString(16)}`, false)) as { timestamp: string })
+        .timestamp,
+    )
+  leafIndexOf(state, commitmentLeaf(a.note.commitment, time))
+  return time
+}
+
+/**
+ * A private transfer: one note in, two out -- the recipient's, and the change
+ * -- with the relayer's fee as the only `amountOut`. Nothing is paid to a
+ * public address but that fee, to the relayer's own signer. The recipient is
+ * found by the viewing key it put in the Keystore when it registered: their
+ * note is sealed to it, under a secret drawn at random as the SDK draws it, so
+ * the app finds it the way it finds any note sent to it. An address with no
+ * viewing key is refused rather than paid out of band, as the app refuses it
+ * unless told otherwise: a CLI has no safe channel for the secret.
+ *
+ * No request names the note. The relayer's quote names the asset, the trees
+ * are rebuilt from logs, and the end is found by syncing, not by asking about
+ * the transaction the relayer sent or the nullifier it spends.
+ */
+async function transfer(
+  key: string | undefined,
+  amountArg: string | undefined,
+  to: string | undefined,
+  v: Flags,
+  c: Common,
+) {
+  if (!key || !amountArg || !to) throw new UsageError('usage: moneysurfer v2 transfer <asset> <amount|all> <recipient>')
+  if (v.self) throw new UsageError('a transfer goes through a relayer: submitting it yourself puts your address on it')
+  const circuit = transactCircuit(1, 2)
+  for (const kind of ['wasm', 'zkey', 'vkey'] as const) {
+    if (!current(circuit, kind))
+      throw new UsageError(`a transfer proves with ${circuit} -- run \`moneysurfer v2 setup ${circuit}\``)
+  }
+  const recipient = checksummed(to)
+  const net = await connect()
+  const all = await readAssets(net)
+  const asset = pickAsset(all, key)
+  // With --safe the notes are the Safe's. The relayer still submits, so the Safe signs nothing.
+  const { keys, root, owner } = await account(net, c)
+  if (recipient.toLowerCase() === owner.toLowerCase())
+    throw new UsageError(`${recipient} is this account -- a transfer pays someone else`)
+  const [registered, theirViewing, theirNullifying] = await Promise.all([
+    read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner),
+    read(net, KEYSTORE_ADDR, KEYSTORE.viewingKeys, recipient),
+    read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, recipient),
+  ])
+  if (registered === 0n)
+    throw new UsageError(`${owner} is not in the Keystore -- run \`moneysurfer v2 register\` first`)
+  const viewingKey = theirViewing as unknown as Uint8Array
+  if (viewingKey.every((b) => b === 0)) {
+    throw new UsageError(
+      `${recipient} has no viewing key in the Keystore on ${chainName(chainId())}, so it could not find a note sent to it.\n` +
+        '  Ask them to register with Privacy Pools V2 on this chain first.',
+    )
+  }
+  if (theirNullifying === 0n)
+    log(
+      `${recipient} has a viewing key but no spending key yet: it will see the note, and can spend it once registered`,
+    )
+
+  const maxPercent = c.maxFeePercent ?? 1
+  const r = await pickTransferRelayer(v.relayer ? [v.relayer] : RELAYERS, asset)
+  log(`relayer ${r.base}: fee ${amountOf(asset, r.quote.feeAmount)}, submitted from ${r.quote.processor}`)
+  const ev = await sync(net, log)
+  const { accounts } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
+  const amount = amountArg === 'all' ? 'all' : parseUnits(amountArg, asset.decimals)
+  const a = pickNote(accounts, amount === 'all' ? 'all' : amount + r.quote.feeAmount, v.id)
+  // What the recipient gets under a quote: `all` is the note less the fee.
+  const sent = (q: TransferQuote) => {
+    const value = amount === 'all' ? a.note.value - q.feeAmount : amount
+    if (value <= 0n)
+      throw new UsageError(`the fee of ${amountOf(asset, q.feeAmount)} leaves nothing of account #${a.index + 1n}`)
+    if (value + q.feeAmount > a.note.value) {
+      throw new UsageError(
+        `account #${a.index + 1n} holds ${amountOf(asset, a.note.value)}; this needs ${amountOf(asset, value + q.feeAmount)} with the fee`,
+      )
+    }
+    const why = tooDear(asset, q, value + q.feeAmount, maxPercent)
+    if (why) throw new UsageError(`relayer ${r.base} ${why}\n  raise --max-fee-percent, or name another with --relayer`)
+    return value
+  }
+  let q = r.quote
+  let value = sent(q)
+
+  const [state, ks, asp] = await Promise.all([stateTree(net, ev), keystoreTree(net, ev), aspSet(net, log)])
+  const timestamp = await insertedAt(net, a, state)
+  aspIndexOf(asp, a.label)
+  const note = {
+    owner,
+    noteSecret: a.note.noteSecret,
+    tokenId: asset.tokenId,
+    value: a.note.value,
+    label: a.label,
+    timestamp,
+  }
+  const theirSecret = generateSecret()
+
+  type Spend = { proof: Proof; notes: NoteData[] }
+  const proveTransfer = async (q: TransferQuote, value: bigint): Promise<Spend> => {
+    const change = {
+      owner,
+      noteSecret: changeSecret(root, a.label, BigInt(a.spends.length)),
+      value: a.note.value - value - q.feeAmount,
+      label: a.label,
+    }
+    const paid = { owner: recipient, noteSecret: theirSecret, value, label: a.label }
+    // The change first, then the recipient's, as the SDK orders them. The
+    // change is sealed to our own key: it is how `balance` learns its value.
+    const notes = [
+      sealedNote(keys.viewingPublicKey, { ...change, tokenId: asset.tokenId }),
+      sealedNote(viewingKey, { ...paid, tokenId: asset.tokenId }),
+    ]
+    log(`proving ${circuit} on ${c.threads} threads ...`)
+    const t = transactWitness(
+      { owner, privateNullifyingKey: keys.privateNullifyingKey, privateRevocableKey: keys.privateRevocableKey },
+      [note],
+      [change, paid],
+      { state, keystore: ks, asp: asp.tree },
+      { amountOut: q.feeAmount, context: transactContext(q.processor, q.data, notes) },
+    )
+    return { proof: await prove(t.circuit, t.input, c.threads), notes }
+  }
+
+  log(`transferring ${amountOf(asset, value)} from account #${a.index + 1n} to ${recipient}`)
+  log(`  ${amountOf(asset, a.note.value - value - q.feeAmount)} stays in the pool as a new note`)
+  let spend = await proveTransfer(q, value)
+  // A fresh quote for the same fee, from the same signer, keeps the proof.
+  for (let tries = 0; Date.now() > q.expiration - 5_000; tries++) {
+    if (tries === 3)
+      throw new Error("the relayer's quote keeps expiring before the proof is ready -- try more --threads")
+    log('the quote expired while proving; asking again')
+    const fresh = await transferQuote(r.base, asset.tokenId, r.details.relayerAddress)
+    const same =
+      fresh.feeAmount === q.feeAmount &&
+      fresh.processor.toLowerCase() === q.processor.toLowerCase() &&
+      bytesToHex(fresh.data) === bytesToHex(q.data)
+    q = fresh
+    if (!same) {
+      log(`  the fee moved to ${amountOf(asset, q.feeAmount)}`)
+      value = sent(q)
+      spend = await proveTransfer(q, value)
+    }
+  }
+
+  // Simulated as the relayer will send it: from its signer, straight to the pool.
+  const s = solidityProof(spend.proof)
+  const call = {
+    to: POOL_ADDR,
+    data: POOL.transact.encodeInput({
+      proof: { pA: s.pA, pB: s.pB, pC: s.pC, pubSignals: groupTransact(spend.proof.publicSignals, 1, 2) },
+      transactParams: { processooor: q.processor, data: q.data },
+      notes: spend.notes.map((n) => ({ hint: hexToBytes(n.hint.slice(2)), ciphertext: n.ciphertext })),
+    }),
+  }
+  const sim = await net.dryRun({ from: q.processor, to: call.to, data: hex(call.data) })
+  if (!sim.success) throw new UsageError(`it would revert, nothing was sent: ${sim.reason}`)
+  log('simulated: the pool accepts it')
+  if (c.dryRun) {
+    out(
+      JSON.stringify(
+        {
+          relayer: r.base,
+          to: call.to,
+          data: hex(call.data),
+          recipient,
+          amount: String(value),
+          fee: String(q.feeAmount),
+        },
+        null,
+        2,
+      ),
+    )
+    return
+  }
+  const spent = nullifierOf(keys.privateNullifyingKey, a.note.commitment)
+  const tx = await relayTransfer(r.base, { quote: q, ...spend, inputs: 1 })
+  log(`relayer sent ${tx} -- waiting for the chain`)
+  // Synced logs say when it is done: they name a block range, not the
+  // transaction the relayer sent or the nullifier it spends.
+  for (const deadline = Date.now() + 15 * 60_000; Date.now() < deadline; await sleep(8000)) {
+    if ((await sync(net)).transacts.some((t) => t.nullifiers.includes(spent))) return log(`transferred: ${tx}`)
+  }
+  throw new Error('not confirmed within 15 minutes -- check `moneysurfer v2 balance` before trying again')
+}
+
 /**
  * `transact`'s public signals go on the wire grouped, one sub-array per bullet:
  * nullifiers, commitments, then a singleton each for stateRoot, keystoreRoot,
@@ -1081,14 +1317,18 @@ export const HELP: string = `moneysurfer v2 -- Privacy Pools V2 from the command
                                      <to> has to be the submitter then, unless the asset is
                                      wrapped: its router pays <to>, while the pool pays msg.sender
        --owner ADDR                  with --safe: spend ADDR's notes, not the Safe's
+  v2 transfer <asset> <amount|all> <to>   pay <to> a note inside the pool, through a relayer;
+                                     the change stays yours as a new note, and only the
+                                     relayer's fee leaves the pool. <to> must be registered
+       --id N | --relayer URL        as withdraw
   v2 ragequit <asset> --id N         take a note back publicly, to the owning address
   v2 status | trees                  the deployment, and both trees rebuilt from logs
 
   --chain CHAIN                      ethereum (default), optimism, base, arbitrum or bnb; each
                                      chain has its own notes; each has a default RPC
-  --max-fee-percent N                on withdraw, refuse a relayer fee above N% (default 1);
-                                     on deposit, how far over the wrapping quote you will go
-                                     (default 0.0001, one part per million)
+  --max-fee-percent N                on withdraw and transfer, refuse a relayer fee above N%
+                                     (default 1); on deposit, how far over the wrapping quote
+                                     you will go (default 0.0001, one part per million)
 
 amounts are human units of what you spend. For a wrapped asset (usdc, usdt) a deposit spends
 the underlying, while the note's value is in the yield vault's shares -- and a share is worth
@@ -1111,6 +1351,7 @@ export const COMMANDS = [
   'sync',
   'deposit',
   'withdraw',
+  'transfer',
   'ragequit',
   'status',
   'trees',
@@ -1128,6 +1369,7 @@ export async function run(cmd: string, rest: string[], v: Flags, c: Common): Pro
     sync: () => syncCmd(),
     deposit: () => deposit(rest[0], rest[1], c),
     withdraw: () => withdraw(rest[0], rest[1], rest[2], v, c),
+    transfer: () => transfer(rest[0], rest[1], rest[2], v, c),
     ragequit: () => ragequit(rest[0], v, c),
     status: () => status(),
     trees: () => trees(),

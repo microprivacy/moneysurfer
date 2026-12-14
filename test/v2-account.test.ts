@@ -22,7 +22,7 @@ import { test } from 'node:test'
 import { x25519 } from '@noble/curves/ed25519.js'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { symbolKey, uniqueKeys } from '../src/shared/symbols.ts'
-import { recover, spendable } from '../src/v2/account.ts'
+import { madeBy, recover, spendable } from '../src/v2/account.ts'
 import type { Deposit, PoolEvents, Transact } from '../src/v2/chain.ts'
 import {
   APP_IDENTIFIER,
@@ -38,6 +38,7 @@ import {
   SNARK_FIELD,
   secretDerivationTypedData,
 } from '../src/v2/crypto.ts'
+import { sealedNote } from '../src/v2/deposit.ts'
 
 const SEED = hexToBytes('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff')
 const OWNER = '0x1111111111111111111111111111111111111111'
@@ -223,6 +224,63 @@ test('a spend whose change this seed cannot derive is reported, not skipped', ()
   assert.equal(accounts.length, 1)
   assert.match(accounts[0]!.lost!, /change this seed does not derive/)
   assert.equal(spendable(accounts[0]!), false)
+})
+
+/** A transfer of `sent` out of a 1000 deposit for a fee of 7, its change sealed to `changeKey` when given. */
+function transferEvents(sent: bigint, changeKey?: Uint8Array) {
+  const keys = deriveKeys(SEED)
+  const d = depositEvent(0n, 1000n)
+  const { noteSecret, depositSecret } = depositSecrets(SEED, TOKEN, 0n, 1)
+  const label = labelOf(precommitment(noteAddressHash(OWNER, noteSecret), TOKEN, 1000n), depositSecret)
+  const change = { noteSecret: changeSecret(SEED, label, 0n), value: 1000n - sent - 7n, tokenId: TOKEN, label }
+  const paid = { noteSecret: 42n, value: sent, tokenId: TOKEN, label }
+  const commit = (owner: string, n: typeof change) =>
+    commitment(precommitment(noteAddressHash(owner, n.noteSecret), TOKEN, n.value), label)
+  const tx = { ...at, tx: '0xab' }
+  const t: Transact = {
+    ...tx,
+    tokenId: TOKEN,
+    amountOut: 7n, // the relayer's fee: all that leaves the pool
+    nullifiers: [nullifier(keys.privateNullifyingKey, d.commitment)],
+    commitments: [commit(OWNER, change), commit(RECIPIENT, paid)],
+    processooor: RECIPIENT,
+  }
+  const notes = [
+    ...(changeKey ? [{ ...tx, n: sealedNote(changeKey, change) }] : []),
+    { ...tx, n: sealedNote(x25519.keygen().publicKey, paid) },
+    // a note of ours from another transaction says nothing about this one
+    { ...at, n: sealedNote(keys.viewingPublicKey, { ...change, value: 1n }) },
+  ].map(({ n, ...where }) => ({ ...where, hint: 0n, ciphertext: bytesToHex(n.ciphertext) }))
+  return { keys, change, ev: events({ deposits: [d], transacts: [t], notes }) }
+}
+
+const RECIPIENT = '0x3333333333333333333333333333333333333333'
+
+test("a transfer's change is followed through the note sealed to our own key", () => {
+  const { keys, change, ev } = transferEvents(400n, deriveKeys(SEED).viewingPublicKey)
+  const { accounts } = recover(keys, SEED, OWNER, [TOKEN], ev, 1)
+  assert.equal(accounts.length, 1)
+  assert.equal(accounts[0]!.lost, undefined)
+  assert.equal(accounts[0]!.note.value, 593n)
+  assert.equal(accounts[0]!.note.noteSecret, change.noteSecret)
+  assert.equal(accounts[0]!.spends.length, 1)
+  // the leaf to spend it from is the transfer's, not the deposit's
+  assert.equal(madeBy(accounts[0]!).tx, '0xab')
+  assert.ok(spendable(accounts[0]!))
+})
+
+test('a transfer of everything leaves an empty change note, not a lost one', () => {
+  const { keys, ev } = transferEvents(993n, deriveKeys(SEED).viewingPublicKey)
+  const { accounts } = recover(keys, SEED, OWNER, [TOKEN], ev, 1)
+  assert.equal(accounts[0]!.lost, undefined)
+  assert.equal(accounts[0]!.note.value, 0n)
+  assert.equal(spendable(accounts[0]!), false)
+})
+
+test('a transfer whose change was not sealed to us is reported, not guessed', () => {
+  const { keys, ev } = transferEvents(400n, x25519.keygen().publicKey)
+  const { accounts } = recover(keys, SEED, OWNER, [TOKEN], ev, 1)
+  assert.match(accounts[0]!.lost!, /change this seed does not derive/)
 })
 
 test('a ragequit account is not spendable', () => {

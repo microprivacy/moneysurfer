@@ -5,8 +5,9 @@
 
 /**
  * The relayer client, against replies shaped like 0xbow's production relayer.
- * Nothing here talks to it: `fetch` is replaced, and the one recorded reply is
- * a real committed quote for a withdrawal to 0x...dEaD on mainnet.
+ * Nothing here talks to it: `fetch` is replaced, and the recorded replies are
+ * real committed quotes on mainnet, for a withdrawal to 0x...dEaD and for a
+ * private transfer.
  */
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
@@ -14,7 +15,7 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import { RELAY_ADDR } from '../src/v2/config.ts'
 import { decodePayoutRouting, payoutRouting } from '../src/v2/crypto.ts'
 import type { Proof } from '../src/v2/prover.ts'
-import { quote, quoteGross, RELAY, wireProof } from '../src/v2/relayer.ts'
+import { quote, quoteGross, RELAY, relayTransfer, transferQuote, wireProof } from '../src/v2/relayer.ts'
 
 const NATIVE = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE'
 const DEAD = '0x000000000000000000000000000000000000dEaD'
@@ -150,6 +151,91 @@ test('a gross amount is what leaves the note, the fee included', async () => {
 test('a fee that eats the whole withdrawal is refused rather than quoted', async () => {
   serve(honest(() => 20_000n))
   await assert.rejects(quoteGross(BASE, NATIVE, DEAD, 10_000n), /leaves nothing/)
+})
+
+/** POST /v1/quote/evm/1/transfer for ETH, as the production relayer answered it. */
+const SIGNER = '0x9e2f1B234953F46c6091636290E9035618EA3C07'
+const RECORDED_TRANSFER = {
+  feeAmount: '260096595681000',
+  gasPrice: '262723834',
+  txCost: '990000',
+  processor: SIGNER,
+  feeCommitment: {
+    feeAmount: '260096595681000',
+    asset: NATIVE,
+    data: '0x000000000000000000000000fdece433a742f4c1b7020ad1731ffe24a47d9a2a000000000000000000000000fdece433a742f4c1b7020ad1731ffe24a47d9a2a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',
+    expiration: 1797257339533,
+    signedRelayerCommitment:
+      '0xbf519a49bf6167ea55f932339f85f2e45e1bca6876549c741a725191abee283d6d85ae9ef3675e4bd8aa3545d6a8d027e45deb38f1c7796a12d7ece8a38b1f421c',
+  },
+}
+
+/** Like `serve`, keeping the URL too. */
+function serveAt(reply: (url: string) => unknown) {
+  const asked: { url: string; body: Record<string, unknown> }[] = []
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    asked.push({ url, body: JSON.parse(String(init?.body ?? '{}')) })
+    return new Response(JSON.stringify(reply(url)), { status: 201 })
+  }) as typeof fetch
+  return asked
+}
+
+test('a transfer quote names the asset and nothing else', async () => {
+  const asked = serveAt(() => RECORDED_TRANSFER)
+  const q = await transferQuote(BASE, NATIVE, SIGNER)
+  assert.equal(asked[0]!.url, `${BASE}/v1/quote/evm/1/transfer`)
+  assert.deepEqual(asked[0]!.body, { asset: NATIVE, commit: true })
+  assert.equal(q.feeAmount, 260_096_595_681_000n)
+  assert.equal(q.processor, SIGNER)
+  assert.equal(bytesToHex(q.data), RECORDED_TRANSFER.feeCommitment.data.slice(2))
+  // handed back verbatim: the relayer checks its own signature over it
+  assert.deepEqual(q.commitment, RECORDED_TRANSFER.feeCommitment)
+})
+
+test('a transfer quote from another signer, in another asset, or for no fee is refused', async () => {
+  const other = '0x2222222222222222222222222222222222222222'
+  serveAt(() => ({ ...RECORDED_TRANSFER, processor: other }))
+  await assert.rejects(transferQuote(BASE, NATIVE, SIGNER), /submit as 0x2222.*details name/)
+  serveAt(() => RECORDED_TRANSFER)
+  await assert.rejects(transferQuote(BASE, DEAD, SIGNER), /the fee is in 0xEeee/)
+  serveAt(() => ({ ...RECORDED_TRANSFER, feeAmount: '1' }))
+  await assert.rejects(transferQuote(BASE, NATIVE, SIGNER), /signed a fee of 260096595681000 while quoting 1/)
+  const free = { ...RECORDED_TRANSFER.feeCommitment, feeAmount: '0' }
+  serveAt(() => ({ ...RECORDED_TRANSFER, feeAmount: '0', feeCommitment: free }))
+  await assert.rejects(transferQuote(BASE, NATIVE, SIGNER), /no fee/)
+})
+
+test('a transfer is relayed with its commitment, the proof and both sealed notes', async () => {
+  const asked = serveAt((url) => (url.endsWith('/quote/evm/1/transfer') ? RECORDED_TRANSFER : { txHash: '0xbeef' }))
+  const q = await transferQuote(BASE, NATIVE, SIGNER)
+  const proof = {
+    proof: {
+      pi_a: [1n, 2n, 1n],
+      pi_b: [
+        [3n, 4n],
+        [5n, 6n],
+        [1n, 0n],
+      ],
+      pi_c: [7n, 8n, 1n],
+    },
+    publicSignals: [9n],
+  }
+  const notes = [
+    { hint: `0x${'11'.repeat(32)}`, ciphertext: Uint8Array.of(1, 2) },
+    { hint: `0x${'22'.repeat(32)}`, ciphertext: Uint8Array.of(3) },
+  ]
+  const tx = await relayTransfer(BASE, { quote: q, proof: proof as unknown as Proof, notes, inputs: 1 })
+  assert.equal(tx, '0xbeef')
+  assert.equal(asked[1]!.url, `${BASE}/v1/relay/evm/1/transfer`)
+  const body = asked[1]!.body
+  assert.deepEqual(body.signedFeeCommitment, RECORDED_TRANSFER.feeCommitment)
+  assert.deepEqual(body.noteData, [
+    { hint: notes[0]!.hint, data: '0x0102' },
+    { hint: notes[1]!.hint, data: '0x03' },
+  ])
+  assert.equal(body.inputNullifierNumber, 1)
+  assert.equal(body.outputCommitmentNumber, 2)
+  assert.deepEqual((body.proof as { publicSignals: string[] }).publicSignals, ['0x9'])
 })
 
 test('the proof goes to the relayer in snarkjs shape, every number hex', () => {

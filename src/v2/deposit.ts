@@ -13,11 +13,11 @@
  * charges the asset's `vettingFeeBPS` on top of the deposited value, and it
  * forwards the third argument to the ASPRegistry untouched.
  */
-import { numberToBytesBE } from '@noble/curves/utils.js'
+import { bytesToNumberBE, numberToBytesBE } from '@noble/curves/utils.js'
 import { bytesToHex, hexToBytes, randomBytes } from '@noble/hashes/utils.js'
 import { RLP } from 'micro-eth-signer/core/rlp.js'
 import type { SafeQueue } from '../shared/safe.ts'
-import { encodeOpening, seal } from './asp.ts'
+import { encodeOpening, seal, unseal } from './asp.ts'
 import { ENTRYPOINT } from './chain.ts'
 import { ASP_PUBLIC_KEY, ENTRYPOINT_ADDR, isNative, NATIVE, UsageError } from './config.ts'
 import { commitment, depositContext, label as labelOf, noteAddressHash, precommitment } from './crypto.ts'
@@ -34,17 +34,19 @@ export type NoteData = { hint: string; ciphertext: Uint8Array }
  */
 export const NO_NOTE: NoteData = { hint: `0x${'00'.repeat(32)}`, ciphertext: new Uint8Array(0) }
 
+/** What a sealed note tells whoever holds the viewing key it was sealed to. */
+export type NotePayload = { noteSecret: bigint; value: bigint; tokenId: string; label: bigint }
+
 /**
- * A note sealed to its owner's own viewing key, as the SDK publishes every
- * change note: `RLP([0x02, 0x01, noteSecret, value, tokenId, label])` in the
- * same sealed box as the ASP opening, under a random hint. The pool would take
- * NO_NOTE here too, but the relayer refuses empty note data. `value` is padded
- * to 32 bytes, as the SDK's transact path pads it.
+ * A note sealed to an owner's viewing key, as the SDK publishes every output:
+ * `RLP([0x02, 0x01, noteSecret, value, tokenId, label])` in the same sealed box
+ * as the ASP opening, under a random hint. A change note is sealed to the
+ * spender's own key, a transfer's to the key the recipient put in the
+ * Keystore. The pool would take NO_NOTE for a change note too, but the relayer
+ * refuses empty note data. `value` is padded to 32 bytes, as the SDK's
+ * transact path pads it.
  */
-export function selfNote(
-  viewingPublicKey: Uint8Array,
-  n: { noteSecret: bigint; value: bigint; tokenId: string; label: bigint },
-): NoteData {
+export function sealedNote(viewingPublicKey: Uint8Array, n: NotePayload): NoteData {
   const payload = RLP.encode([
     Uint8Array.of(2),
     Uint8Array.of(1),
@@ -54,6 +56,25 @@ export function selfNote(
     numberToBytesBE(n.label, 32),
   ])
   return { hint: `0x${bytesToHex(randomBytes(32))}`, ciphertext: seal(payload, viewingPublicKey) }
+}
+
+/** Open a note sealed to `viewingPrivateKey`'s public half; undefined when it was sealed to someone else. */
+export function openNote(viewingPrivateKey: Uint8Array, ciphertext: Uint8Array): NotePayload | undefined {
+  let fields: unknown
+  try {
+    fields = RLP.decode(unseal(ciphertext, viewingPrivateKey))
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(fields) || fields.length !== 6) return undefined
+  const [version, kind, noteSecret, value, tokenId, label] = fields as Uint8Array[]
+  if (version?.[0] !== 2 || kind?.[0] !== 1 || tokenId?.length !== 20) return undefined
+  return {
+    noteSecret: bytesToNumberBE(noteSecret!),
+    value: bytesToNumberBE(value!),
+    tokenId: `0x${bytesToHex(tokenId)}`,
+    label: bytesToNumberBE(label!),
+  }
 }
 
 export type DepositParams = {

@@ -81,6 +81,31 @@ for (const [n, m] of [
   })
 }
 
+test("transact_1x2: a transfer pays another owner's note, and only the fee leaves", {
+  ...(have('transact_1x2', 'wasm') ? {} : { skip: 'run `moneysurfer v2 setup transact_1x2` first' }),
+}, async () => {
+  const { notes, trees } = scenario(1, 1)
+  const fee = 7n
+  const label = notes[0]!.label
+  const outs: Output[] = [
+    { owner: account.owner, noteSecret: generateSecret(), value: notes[0]!.value - 1000n - fee, label },
+    { owner: '0x3333333333333333333333333333333333333333', noteSecret: generateSecret(), value: 1000n, label },
+  ]
+  const t = transact(account, notes, outs, trees, { amountOut: fee, context: generateSecret() })
+  const w = await witnessCalculator(load('transact_1x2', 'wasm'))
+  const witness = w(t.input)
+  assert.deepEqual(witness.slice(1, 4), [...t.nullifiers, ...t.commitments])
+  // the recipient's commitment binds their address, not ours
+  assert.equal(t.input.ownerAddress, BigInt(account.owner))
+  assert.notEqual(
+    t.commitments[1],
+    transact(account, notes, [outs[0]!, { ...outs[1]!, owner: account.owner }], trees, {
+      amountOut: fee,
+      context: 0n,
+    }).commitments[1],
+  )
+})
+
 test('the ASP leaf is the hashed label, not the label', {
   ...(have('transact_1x1', 'wasm') ? {} : { skip: 'no wasm' }),
 }, async () => {
