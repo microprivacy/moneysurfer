@@ -38,16 +38,13 @@ const section = (help: string) => help.split('\n').slice(2).join('\n').replace(/
 
 /** The flags both protocols take, so `v1 --help` and `v2 --help` list them too. */
 const SHARED = `shared by both:
-  --safe SAFE                        propose to that Safe's owners instead of sending -- signed by
-                                     an owner, or a proposer they added. The Safe is then the
-                                     depositor, and the only address that can ragequit
-  --rpc-url URL                      your own RPC instead of the public default
-  --all-chains                       on balance, read every chain, not only those the seed has
-                                     found notes on or deposited to before
+  --safe SAFE                        propose a Safe transaction (Safe owns the deposit)
+  --rpc-url URL                      override the default RPC
+  --all-chains                       scan all chains for balance
   --threads N                        prover threads (default: all cores)
-  --dry-run                          prove and simulate, but send nothing
+  --dry-run                          simulate only (V1: withdraw only)
 
-signing -- a local key, or else a wallet (Frame, or the one at --rpc-url):
+signing (default: Frame or wallet at --rpc-url):
   --private-key PK | MONEYSURFER_PRIVATE_KEY, --account NAME, --keystore FILE, --from ADDR
 
 env: MONEYSURFER_HOME, MONEYSURFER_ASSETS, MONEYSURFER_SAFE_TX_SERVICE, MONEYSURFER_CHUNK,
@@ -55,7 +52,7 @@ env: MONEYSURFER_HOME, MONEYSURFER_ASSETS, MONEYSURFER_SAFE_TX_SERVICE, MONEYSUR
 
 const HELP = `moneysurfer -- Lightweight CLI for Privacy Pools V1 and V2
 
-  moneysurfer [v1|v2] <command> ...    v1 is assumed for a command only V1 has
+  moneysurfer [v1|v2] <command> ...    shared commands default to V1
 
 ${section(v1.HELP)}
 

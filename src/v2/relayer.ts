@@ -197,7 +197,6 @@ export async function relay(
     outputCommitmentNumber: o.notes.length,
     ...(o.redeem && { processorAddress: o.redeem.router, minUnderlyingOut: String(o.redeem.minUnderlyingOut) }),
   })
-  if (typeof reply.txHash !== 'string')
-    throw new Error(`the relayer answered without a transaction: ${JSON.stringify(reply)}`)
+  if (typeof reply.txHash !== 'string') throw new Error('relayer returned no transaction hash')
   return reply.txHash
 }

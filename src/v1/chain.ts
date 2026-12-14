@@ -393,9 +393,7 @@ export async function pools(net: RpcClient, chainId: number): Promise<Pool[]> {
       const [symbol, decimals] = await Promise.all([read(net, asset, ERC20.symbol), read(net, asset, ERC20.decimals)])
       reg.tokens[asset] = { symbol, decimals: Number(decimals) }
     } catch (err) {
-      process.stderr.write(
-        `skipping the pool for ${asset}: its symbol or decimals are unreadable (${(err as Error).message})\n`,
-      )
+      process.stderr.write(`Skipping ${asset}: unreadable token metadata (${(err as Error).message})\n`)
     }
   }
   reg.block = head
@@ -548,9 +546,7 @@ export async function stateTree(net: RpcClient, p: Pool, ev: PoolEvents): Promis
     read(net, p.address, POOL.currentTreeSize),
   ])
   if (BigInt(tree.size) !== size || tree.root !== root) {
-    throw new Error(
-      `the synced state tree (${tree.size} leaves) does not match the pool's (${size}) -- a deposit may have just landed; try again`,
-    )
+    throw new Error(`state tree size mismatch (${tree.size} vs ${size}); retry sync`)
   }
   return tree
 }
@@ -607,7 +603,7 @@ export async function aspSet(net: RpcClient, p: Pool, scope: bigint, log?: (s: s
       const levels = (await res.json()) as string[][]
       const tree = matching(levels[0]!.map(BigInt), root)
       if (!tree) {
-        log?.(`${gw} served ${cid}, but it does not hash to the ASP root -- ignored`)
+        log?.(`Ignoring ${gw}: ASP root mismatch`)
         continue
       }
       save(tree)
@@ -616,7 +612,7 @@ export async function aspSet(net: RpcClient, p: Pool, scope: bigint, log?: (s: s
       // next gateway
     }
   }
-  log?.(`no IPFS gateway served ${cid}; asking the ASP's API instead (it sees your IP, not your notes)`)
+  log?.('IPFS unavailable. Falling back to ASP API (exposes your IP).')
   const res = await fetch(`${ASP_API}/${p.chainId}/public/mt-leaves`, {
     headers: { 'X-Pool-Scope': String(scope) },
     signal: AbortSignal.timeout(60_000),

@@ -97,7 +97,7 @@ export async function safeQueue(net: RpcClient, chainId: number, safe: string): 
     `${SAFE_TX_SERVICE}/${safePrefix(chainId)}/api/v1/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&limit=100`
   while (url) {
     const res = await fetch(url, { signal: AbortSignal.timeout(30_000) })
-    if (!res.ok) throw new Error(`the Safe Transaction Service would not list the Safe's queue (HTTP ${res.status})`)
+    if (!res.ok) throw new Error(`Safe queue unavailable (HTTP ${res.status})`)
     const page = (await res.json()) as {
       next: string | null
       results: { nonce: string | number; data: string | null }[]
@@ -141,14 +141,14 @@ export function batch(calls: SafeCall[]): SafeCall {
 async function simulate(net: RpcClient, safe: string, call: SafeCall) {
   if (!call.operation) {
     const sim = await net.dryRun({ from: safe, to: call.to, value: call.value, data: hex(call.data) })
-    if (!sim.success) throw new UsageError(`executed by the Safe, the call would revert: ${sim.reason}`)
+    if (!sim.success) throw new UsageError(`Safe call would revert: ${sim.reason}`)
     return
   }
   const code = await net.call('eth_getCode', call.to, 'latest')
   try {
     await net.call('eth_call', { from: safe, to: safe, data: hex(call.data) }, 'latest', { [safe]: { code } })
   } catch (e) {
-    throw new UsageError(`executed by the Safe, the batch would revert: ${(e as Error).message}`)
+    throw new UsageError(`Safe batch would revert: ${(e as Error).message}`)
   }
 }
 
@@ -249,14 +249,14 @@ export async function proposeSafeTx(o: {
   // limits) come back as HTML; read text so those still say something useful.
   const text = await res.text()
   if (!res.ok) {
-    let why = text.slice(0, 300)
+    let why = text
     try {
       const json = JSON.parse(text) as { message?: string; detail?: string }
       why = json.message ?? json.detail ?? text
     } catch {
       // not JSON; the raw text it is
     }
-    throw new Error(`the Safe Transaction Service refused the proposal (HTTP ${res.status}): ${why}`)
+    throw new Error(`Safe proposal rejected (HTTP ${res.status}): ${String(why).slice(0, 300)}`)
   }
   return { safeTxHash, queue: `https://app.safe.global/transactions/queue?safe=${prefix}:${o.safe}` }
 }

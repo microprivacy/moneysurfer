@@ -42,14 +42,12 @@ export const current = (circuit: string, kind: Kind) =>
 /** Read an artifact off disk, refusing it if it no longer hashes to the manifest. */
 export function load(circuit: string, kind: Kind): Uint8Array {
   const file = path(circuit, kind)
-  if (!existsSync(file)) throw new UsageError(`${circuit}.${kind} is not downloaded -- run \`setup ${circuit}\``)
+  if (!existsSync(file)) throw new UsageError(`missing ${circuit}.${kind}; run \`moneysurfer v2 setup ${circuit}\``)
   const bytes = new Uint8Array(readFileSync(file))
   const want = pinned(circuit, kind)
   const got = bytesToHex(sha256(bytes))
   if (got !== want) {
-    throw new UsageError(
-      `${file} has sha256 ${got}, not the pinned ${want} -- it is from an older set; run \`moneysurfer v2 setup ${circuit}\``,
-    )
+    throw new UsageError(`${file}: SHA-256 mismatch; run \`moneysurfer v2 setup ${circuit}\``)
   }
   return bytes
 }
@@ -62,7 +60,7 @@ export async function fetchArtifact(circuit: string, kind: Kind): Promise<Uint8A
   if (!res.ok) throw new Error(`could not fetch ${circuit}.${kind}: ${url}: HTTP ${res.status}`)
   const bytes = new Uint8Array(await res.arrayBuffer())
   const got = bytesToHex(sha256(bytes))
-  if (got !== want) throw new Error(`${url} has sha256 ${got}, not the pinned ${want} -- refused`)
+  if (got !== want) throw new Error(`${url}: SHA-256 mismatch (got ${got}, expected ${want})`)
   mkdirSync(ASSETS, { recursive: true })
   const file = path(circuit, kind)
   writeFileSync(`${file}.tmp`, bytes)

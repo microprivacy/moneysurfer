@@ -111,10 +111,7 @@ const RECEIPT_TIMEOUT_MS = 15 * 60_000
 
 async function confirm(net: RpcClient, hash: string): Promise<string> {
   const receipt = await net.waitForReceipt(hash, { timeoutMs: RECEIPT_TIMEOUT_MS }).catch((e: Error) => {
-    throw new Error(
-      `transaction ${hash} was not mined within ${RECEIPT_TIMEOUT_MS / 60_000} min -- it may have been ` +
-        `dropped or replaced (e.g. "speed up" in a wallet), or may still land: ${e.message}`,
-    )
+    throw new Error(`transaction ${hash} unconfirmed after ${RECEIPT_TIMEOUT_MS / 60_000} min: ${e.message}`)
   })
   if (!receipt.status) throw new Error(`transaction ${hash} reverted`)
   return hash
@@ -164,7 +161,7 @@ async function walletSigner(wallet: RpcClient, net: RpcClient, chainId: number, 
   const onChain = async () => {
     const was = Number(await wallet.chainId())
     if (was === chainId) return
-    process.stderr.write(`asking the wallet at ${urlOf(wallet)} to switch from ${chainName(was)} to ${want}\n`)
+    process.stderr.write(`Switching wallet to ${want}\n`)
     try {
       await wallet.call('wallet_switchEthereumChain', { chainId: `0x${chainId.toString(16)}` })
     } catch (e) {
@@ -210,8 +207,7 @@ async function walletSigner(wallet: RpcClient, net: RpcClient, chainId: number, 
 
 const noWallet = (wallet: RpcClient, e: unknown) =>
   new UsageError(
-    `no key given, and no wallet answers at ${urlOf(wallet)} (${(e as { cause?: { code?: string } }).cause?.code ?? (e as Error).message}).\n` +
-      '  start Frame, point --rpc-url at another wallet, or pass --private-key / --account / --keystore',
+    `wallet unavailable at ${urlOf(wallet)} (${(e as { cause?: { code?: string } }).cause?.code ?? (e as Error).message}). Start Frame or specify a signer.`,
   )
 
 /** `from`, checked against what the wallet holds, else the wallet's first account. */
@@ -227,7 +223,7 @@ async function walletAccount(wallet: RpcClient, from?: string): Promise<string> 
   const picked = from ?? accounts[0]
   // A wallet may list no accounts until it prompts, so --from is trusted.
   if (!picked) {
-    throw new UsageError(`no key given, and ${urlOf(wallet)} lists no accounts to sign with -- pass --from, or a key`)
+    throw new UsageError(`no accounts at ${urlOf(wallet)}; pass --from or a key`)
   }
   if (from && accounts.length && !accounts.includes(from.toLowerCase())) {
     throw new UsageError(`${urlOf(wallet)} does not hold ${from}; it has ${accounts.join(', ')}`)
