@@ -59,7 +59,7 @@ const hexData = (d?: Uint8Array) => (d ? `0x${bytesToHex(d)}` : '0x')
  */
 export async function makeSigner(net: RpcClient, chainId: number, o: SignerOpts): Promise<Signer> {
   const key = await localKey(o)
-  if (key) return localSigner(net, key)
+  if (key) return localSigner(net, key, o.from)
   return walletSigner(customRpc() ? net : rpc(FRAME_RPC, { retry: false }), net, chainId, o.from)
 }
 
@@ -69,7 +69,7 @@ export async function makeSigner(net: RpcClient, chainId: number, o: SignerOpts)
  */
 export async function signerAddress(o: SignerOpts): Promise<string> {
   const key = await localKey(o)
-  if (key) return addr.fromPrivateKey(key)
+  if (key) return localAddress(key, o.from)
   return walletAccount(rpc(rpcOverrideUrl() ?? FRAME_RPC, { retry: false }), o.from)
 }
 
@@ -117,8 +117,16 @@ async function confirm(net: RpcClient, hash: string): Promise<string> {
   return hash
 }
 
-function localSigner(net: RpcClient, privateKey: string | Uint8Array): Signer {
+function localAddress(privateKey: string | Uint8Array, from?: string): string {
   const address = addr.fromPrivateKey(privateKey)
+  if (from && from.toLowerCase() !== address.toLowerCase()) {
+    throw new UsageError(`--from ${from} does not match local signer ${address}`)
+  }
+  return address
+}
+
+function localSigner(net: RpcClient, privateKey: string | Uint8Array, from?: string): Signer {
+  const address = localAddress(privateKey, from)
   return {
     address,
     async send(call) {

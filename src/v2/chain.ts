@@ -406,8 +406,9 @@ const REORG_BLOCKS = 2000
 
 function writeCache(file: string, json: string) {
   mkdirSync(join(HOME, 'cache'), { recursive: true })
-  writeFileSync(`${file}.tmp`, json)
-  renameSync(`${file}.tmp`, file)
+  const tmp = `${file}.${process.pid}.tmp`
+  writeFileSync(tmp, json)
+  renameSync(tmp, file)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +468,9 @@ const replace = (_k: string, v: unknown) => (typeof v === 'bigint' ? `${v}n` : v
 function loadEvents(): PoolEvents {
   const file = cacheFile()
   if (!existsSync(file)) return empty()
-  return JSON.parse(readFileSync(file, 'utf8'), revive)
+  // Older caches include unconfirmed leaves without block numbers and can't be rolled back.
+  const cached = JSON.parse(readFileSync(file, 'utf8'), revive)
+  return cached.checkpoint ?? empty()
 }
 
 /**
@@ -477,14 +480,8 @@ function loadEvents(): PoolEvents {
 export async function sync(net: RpcClient, log?: (s: string) => void): Promise<PoolEvents> {
   const head = Number(await net.call('eth_blockNumber'))
   const ev = loadEvents()
-  const from = Math.max(deployment().deployedBlock, ev.block - REORG_BLOCKS + 1)
-  const keep = <T extends At>(xs: T[]) => xs.filter((x) => x.block < from)
-  ev.deposits = keep(ev.deposits)
-  ev.ragequits = keep(ev.ragequits)
-  ev.transacts = keep(ev.transacts)
-  ev.notes = keep(ev.notes)
-  // Leaves carry no block, so what is re-read replaces everything at or above
-  // the first index inserted from `from` on; the index in the event says where.
+  if (head < ev.block) throw new Error(`RPC head ${head} is behind cached block ${ev.block}`)
+  const from = ev.block + 1
   const addresses = [POOL_ADDR, KEYSTORE_ADDR, ASP_REGISTRY].map((a) => a.toLowerCase())
   const shown = process.stderr.isTTY && head - from > LOG_CHUNK
   const logs = await getLogs(
@@ -496,6 +493,33 @@ export async function sync(net: RpcClient, log?: (s: string) => void): Promise<P
     shown ? (b) => process.stderr.write(`\r\x1b[K  syncing: block ${b} / ${head}`) : undefined,
   )
   if (shown) process.stderr.write('\r\x1b[K')
+
+  // Persist only the stable prefix. Replay the reorg window in memory on every sync,
+  // including when a previously seen insert has no replacement on the new chain.
+  const stable = head - REORG_BLOCKS
+  if (stable > ev.block) {
+    appendEvents(
+      ev,
+      logs.filter((l) => Number(l.blockNumber) <= stable),
+      stable,
+    )
+    writeCache(cacheFile(), JSON.stringify({ checkpoint: ev }, replace))
+  }
+  appendEvents(
+    ev,
+    logs.filter((l) => Number(l.blockNumber) > stable),
+    head,
+  )
+  log?.(
+    `${ev.deposits.length} deposits, ${ev.transacts.length} transacts, ${ev.ragequits.length} ragequits, ` +
+      `${ev.leaves.length} leaves, ${ev.keystoreLeaves.length} accounts`,
+  )
+  return ev
+}
+
+function appendEvents(ev: PoolEvents, logs: Log[], block: number) {
+  ev.block = block
+  if (!logs.length) return
   const leaves = new Map(ev.leaves)
   const keystoreLeaves = new Map(ev.keystoreLeaves)
   const aspRoots = new Set(ev.aspRoots)
@@ -504,13 +528,6 @@ export async function sync(net: RpcClient, log?: (s: string) => void): Promise<P
   ev.leaves = ordered(leaves)
   ev.keystoreLeaves = ordered(keystoreLeaves)
   ev.aspRoots = [...aspRoots]
-  ev.block = head
-  writeCache(cacheFile(), JSON.stringify(ev, replace))
-  log?.(
-    `${ev.deposits.length} deposits, ${ev.transacts.length} transacts, ${ev.ragequits.length} ragequits, ` +
-      `${ev.leaves.length} leaves, ${ev.keystoreLeaves.length} accounts`,
-  )
-  return ev
 }
 
 function addEvent(

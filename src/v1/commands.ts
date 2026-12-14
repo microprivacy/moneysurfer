@@ -210,7 +210,8 @@ const usedKey = (k: MasterKeys) => bytesToHex(sha256(utf8ToBytes(String(k.master
 async function balance(chain?: number, allChains = false) {
   let found = 0
   const k = masterKeys(mnemonic())
-  for (const { chainId, url } of usedOf(HOME, usedKey(k), await readChains(chain), allChains)) {
+  const chains = usedOf(HOME, usedKey(k), await readChains(chain), allChains || chain !== undefined)
+  for (const { chainId, url } of chains) {
     const net = await connect(chainId, url)
     const ps = await pools(net, chainId)
     const [evs, scopes] = await Promise.all([
@@ -705,6 +706,9 @@ env: MONEYSURFER_MNEMONIC, MONEYSURFER_ENTRYPOINTS`
 export const COMMANDS = ['setup', 'init', 'pools', 'balance', 'sync', 'deposit', 'withdraw', 'ragequit'] as const
 
 export async function run(cmd: string, rest: string[], v: Flags, c: Common): Promise<void> {
+  if (c.dryRun && (cmd === 'deposit' || cmd === 'ragequit')) {
+    throw new UsageError(`v1 ${cmd} does not support --dry-run`)
+  }
   const chain = v.chain === undefined ? undefined : parseChain(v.chain)
   const commands: Record<string, () => unknown> = {
     setup: () => setup(),

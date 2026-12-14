@@ -24,12 +24,15 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { symbolKey, uniqueKeys } from '../src/shared/symbols.ts'
 import { recover, spendable } from '../src/v2/account.ts'
 import type { Deposit, PoolEvents, Transact } from '../src/v2/chain.ts'
+import { pickNote } from '../src/v2/commands.ts'
 import {
   APP_IDENTIFIER,
+  aspLeaf,
   changeSecret,
   commitment,
   depositSecrets,
   deriveKeys,
+  LeanIMT,
   label as labelOf,
   noteAddressHash,
   nullifier,
@@ -167,6 +170,31 @@ test('a deposit this seed made is found again from the log alone', () => {
   // index 1 was never used, so it is where the next deposit goes
   assert.equal(nextIndex.get(TOKEN.toLowerCase()), 1n)
   assert.ok(accounts.every(spendable))
+})
+
+test('concurrent deposits at one index remain separately selectable', () => {
+  const deposits = [depositEvent(0n, 100n), depositEvent(0n, 200n), depositEvent(1n, 300n)]
+  const { accounts, nextIndex } = recover(deriveKeys(SEED), SEED, OWNER, [TOKEN], events({ deposits }), 1)
+  assert.deepEqual(
+    accounts.map((a) => a.id),
+    ['1', '1.2', '2'],
+  )
+  assert.equal(nextIndex.get(TOKEN.toLowerCase()), 2n)
+  const tree = new LeanIMT(accounts.map((a) => aspLeaf(a.label)))
+  const asp = { tree, root: tree.root, source: 'test' }
+  assert.equal(pickNote(accounts, 'all', asp, '#1.2').deposit, deposits[1])
+  assert.equal(pickNote(accounts, 'all', asp, '1').deposit, deposits[0])
+})
+
+test('withdraw skips unapproved notes unless explicitly selected', () => {
+  const deposits = [depositEvent(0n, 500n), depositEvent(1n, 100n), depositEvent(2n, 300n)]
+  const { accounts } = recover(deriveKeys(SEED), SEED, OWNER, [TOKEN], events({ deposits }), 1)
+  const tree = new LeanIMT(accounts.slice(1).map((a) => aspLeaf(a.label)))
+  const asp = { tree, root: tree.root, source: 'test' }
+  assert.equal(pickNote(accounts, 'all', asp).id, '2')
+  assert.equal(pickNote(accounts, 250n, asp).id, '3')
+  assert.throws(() => pickNote(accounts, 400n, asp), /no approved account/)
+  assert.throws(() => pickNote(accounts, 'all', asp, '1'), /lacks ASP approval/)
 })
 
 test("someone else's deposit is not mistaken for ours", () => {

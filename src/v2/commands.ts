@@ -36,6 +36,7 @@ import { type Account, recover, spendable } from './account.ts'
 import { builtFrom, current, fetchArtifact, verificationKey } from './artifacts.ts'
 import {
   ASP,
+  type AspSet,
   type Asset,
   aspIndexOf,
   aspSet,
@@ -93,7 +94,7 @@ import { buildDeposit, type NoteData, queuedDeposits, selfNote } from './deposit
 import { ragequit as ragequitWitness, transact as transactWitness } from './notes.ts'
 import { type Proof, prove, solidityProof } from './prover.ts'
 import { type Details, type Quote, quoteGross, RELAY, relay, details as relayerDetails } from './relayer.ts'
-import { assertRouter, explainRouterRevert, HEADROOM_PPM, quote, ROUTER, redeemQuote, sharesFor } from './zap.ts'
+import { assertRouter, explainRouterRevert, headroomPPM, quote, ROUTER, redeemQuote, sharesFor } from './zap.ts'
 
 const log = (s: string) => process.stderr.write(`${s}\n`)
 const out = (s: string) => process.stdout.write(`${s}\n`)
@@ -194,7 +195,7 @@ async function account(
 const signerFor = (net: RpcClient, c: Common, owner: string) =>
   c.dryRun
     ? Promise.resolve({ address: owner, send: () => Promise.reject(new Error('dry run')) } as unknown as Signer)
-    : makeSigner(net, chainId(), c.sig)
+    : makeSigner(net, chainId(), c.safe ? c.sig : { ...c.sig, from: owner })
 
 // ---------------------------------------------------------------------------
 // setup
@@ -259,7 +260,8 @@ async function balance(c: Common, chain?: number, allChains = false) {
   // Resolved once, and without asking a wallet to switch: the address is the same on every chain.
   const owner = checksummed(c.safe ?? c.sig.from ?? (await signerAddress(c.sig)))
   let found = false
-  for (const { chainId: id, url } of usedOf(HOME, usedKey(keys, owner), await readChains(chain), allChains)) {
+  const chains = usedOf(HOME, usedKey(keys, owner), await readChains(chain), allChains || chain !== undefined)
+  for (const { chainId: id, url } of chains) {
     setChain(id)
     const net = rpc(url)
     await assertChain(net, id)
@@ -311,9 +313,9 @@ async function chainBalance(net: RpcClient, keys: Keys, root: Uint8Array, owner:
                 ? 'approved'
                 : 'not approved yet'
       out(
-        `  ${String(Number(a.index) + 1).padEnd(4)} ${amountOf(asset, a.deposit.value).padStart(24)} ${amountOf(asset, a.note.value).padStart(24)}  ${status.padEnd(17)} ${shortLabel(a.label)}`,
+        `  ${a.id.padEnd(4)} ${amountOf(asset, a.deposit.value).padStart(24)} ${amountOf(asset, a.note.value).padStart(24)}  ${status.padEnd(17)} ${shortLabel(a.label)}`,
       )
-      if (a.lost) log(`  #${Number(a.index) + 1}: ${a.lost}`)
+      if (a.lost) log(`  #${a.id}: ${a.lost}`)
     }
   }
   return true
@@ -327,6 +329,15 @@ async function syncCmd() {
 // ---------------------------------------------------------------------------
 // register -- V2 only
 // ---------------------------------------------------------------------------
+async function registered(net: RpcClient, owner: string, keys: Keys): Promise<boolean> {
+  const current = await read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner)
+  if (current === 0n) return false
+  if (current !== nullifyingKeyHash(keys.privateNullifyingKey)) {
+    throw new UsageError(`${owner} is registered with a different seed`)
+  }
+  return true
+}
+
 /**
  * The Keystore holds one leaf per account, `Poseidon(owner, nullifyingKeyHash,
  * authDigest)`, and every spend proves membership of it. Depositing does not
@@ -338,22 +349,22 @@ async function syncCmd() {
 async function register(c: Common) {
   const net = await connect()
   const { keys, owner } = await account(net, c)
-  const [viewing, nullifying] = await Promise.all([
+  const [viewing, isRegistered] = await Promise.all([
     read(net, KEYSTORE_ADDR, KEYSTORE.viewingKeys, owner),
-    read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner),
+    registered(net, owner, keys),
   ])
   const wantViewing = hex(keys.viewingPublicKey)
   const wantNullifying = nullifyingKeyHash(keys.privateNullifyingKey)
   const haveViewing = hex(viewing as unknown as Uint8Array)
   out(`account      ${owner}`)
   out(`  viewingKey   ${wantViewing}${haveViewing === wantViewing ? '  (already set)' : ''}`)
-  out(`  nullifying   ${hex32(wantNullifying)}${nullifying === wantNullifying ? '  (already set)' : ''}`)
+  out(`  nullifying   ${hex32(wantNullifying)}${isRegistered ? '  (already set)' : ''}`)
   out(`  authDigest   ${hex32(authDigest(keys.privateRevocableKey))}`)
   const calls: SafeCall[] = []
   if (haveViewing !== wantViewing) {
     calls.push({ to: KEYSTORE_ADDR, value: 0n, data: KEYSTORE.setViewingKey.encodeInput(keys.viewingPublicKey) })
   }
-  if (nullifying !== wantNullifying) {
+  if (!isRegistered) {
     calls.push({
       to: KEYSTORE_ADDR,
       value: 0n,
@@ -364,9 +375,6 @@ async function register(c: Common) {
     })
   }
   if (!calls.length) return log('Already registered')
-  if (nullifying !== 0n && nullifying !== wantNullifying) {
-    throw new UsageError(`${owner} uses another seed. Replacing its nullifying key would orphan its notes.`)
-  }
   log('Registration is public')
   if (c.safe) return proposeCalls(net, c, calls, 'registration')
   const signer = await signerFor(net, c, owner)
@@ -444,6 +452,7 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
   if (await read(net, POOL_ADDR, POOL.paused)) throw new UsageError('the PoolVault is paused')
 
   const { keys, root, owner } = await account(net, c)
+  await registered(net, owner, keys)
   const u = units(asset)
   const spendAmount = parseUnits(amountArg, u.decimals)
   if (spendAmount <= 0n) throw new UsageError('deposit amount must be positive')
@@ -462,16 +471,18 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
     )
   }
 
-  // The next unused deposit index for this asset. The walk skips one whose
-  // commitment the pool already holds (mined since the last sync), and one a
-  // deposit waiting in the Safe's queue has claimed -- whatever its value, or
-  // two deposits would share secrets and `recover` would find only one.
+  // A queued deposit can fill a gap before an already mined index.
   const ev = await sync(net)
-  const { nextIndex } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
+  const { accounts, nextIndex } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
+  const used = new Set(accounts.map((a) => a.index))
   const queue = c.safe ? await safeQueue(net, chainId(), c.safe) : undefined
   const waiting = queue ? queuedDeposits(queue, asset.tokenId) : []
   let index = nextIndex.get(asset.tokenId.toLowerCase()) ?? 0n
   for (;;) {
+    if (used.has(index)) {
+      index++
+      continue
+    }
     const s = depositSecrets(root, asset.tokenId, index, chainId())
     const claimed = waiting.some((w) => commitmentAt(asset.tokenId, owner, s, w.value) === w.commitment)
     if (!claimed && (await read(net, POOL_ADDR, POOL.commitments, commitmentAt(asset.tokenId, owner, s, value))) === 0n)
@@ -587,8 +598,7 @@ async function wrappedCall(
   // --max-fee-percent caps the premium over the quote, as it caps a relayer's
   // fee on the way out. Unset, it is the SDK's one part per million -- V1's
   // default of 1% for a relayer fee would be far too generous a bound here.
-  const ppm = c.maxFeePercent === undefined ? HEADROOM_PPM : BigInt(Math.max(1, Math.round(c.maxFeePercent * 10_000)))
-  const q = await quote(net, r.address, value, ppm)
+  const q = await quote(net, r.address, value, headroomPPM(c.maxFeePercent))
   log(`Wrapping ${spendOf(asset, q.underlyingNeeded)} (max ${spendOf(asset, q.maxUnderlyingIn)})`)
   const args = {
     proof: solidityProof(dep.proof),
@@ -627,7 +637,7 @@ async function spendNonce(net: RpcClient, safe: string, a: Account, privateNulli
   const q = await safeQueue(net, chainId(), safe)
   const same = queuedWith(q, nullifierOf(privateNullifyingKey, a.note.commitment))
   if (same) {
-    log(`Conflict: nonce ${same.nonce} also spends #${a.index + 1n}. Reject one proposal.`)
+    log(`Conflict: nonce ${same.nonce} also spends #${a.id}. Reject one proposal.`)
   }
   return nextNonce(q)
 }
@@ -661,15 +671,19 @@ async function proposeCalls(net: RpcClient, c: Common, calls: SafeCall[], what: 
 // ---------------------------------------------------------------------------
 // withdraw -- a transact with one unshielded output
 // ---------------------------------------------------------------------------
-function pickNote(accounts: Account[], amount: bigint | 'all', id?: string): Account {
+export function pickNote(accounts: Account[], amount: bigint | 'all', asp: AspSet, id?: string): Account {
   if (id !== undefined) {
-    const a = accounts.find((x) => String(Number(x.index) + 1) === id.replace(/^#/, ''))
+    const a = accounts.find((x) => x.id === id.replace(/^#/, ''))
     if (!a) throw new UsageError(`no account #${id} (see: moneysurfer v2 balance)`)
     if (!spendable(a)) throw new UsageError(`account #${id} has nothing left to withdraw`)
+    aspIndexOf(asp, a.label)
     return a
   }
-  const a = accounts.find((x) => spendable(x) && (amount === 'all' || x.note.value >= amount))
-  if (!a) throw new UsageError('no account holds that much (see: moneysurfer v2 balance)')
+  const approved = new Set(asp.tree.levels[0])
+  const a = accounts.find(
+    (x) => spendable(x) && (amount === 'all' || x.note.value >= amount) && approved.has(aspLeaf(x.label)),
+  )
+  if (!a) throw new UsageError('no approved account holds that much (see: moneysurfer v2 balance)')
   return a
 }
 
@@ -740,7 +754,7 @@ async function withdraw(
   // Safe can submit a spend of notes another address owns: the pool only
   // requires the sender to be the processooor the proof names.
   const { keys, root, owner } = await account(net, c, c.owner)
-  if ((await read(net, KEYSTORE_ADDR, KEYSTORE.nullifyingKeys, owner)) === 0n) {
+  if (!(await registered(net, owner, keys))) {
     throw new UsageError(`${owner} not registered. Run \`moneysurfer v2 register\`.`)
   }
   // Submitting yourself, the signer is the processooor and is resolved before
@@ -775,13 +789,14 @@ async function withdraw(
       `no spendable ${asset.symbol} notes for this seed at ${owner}. Check \`moneysurfer v2 balance\`${c.safe ? ' or --owner' : ''}.`,
     )
   }
-  const a = pickNote(accounts, amount, v.id)
+  const asp = await aspSet(net, log)
+  const a = pickNote(accounts, amount, asp, v.id)
   const value = amount === 'all' ? a.note.value : amount
   if (value <= 0n || value > a.note.value) {
-    throw new UsageError(`account #${a.index + 1n} holds ${amountOf(asset, a.note.value)}`)
+    throw new UsageError(`account #${a.id} holds ${amountOf(asset, a.note.value)}`)
   }
 
-  const [state, ks, asp] = await Promise.all([stateTree(net, ev), keystoreTree(net, ev), aspSet(net, log)])
+  const [state, ks] = await Promise.all([stateTree(net, ev), keystoreTree(net, ev)])
   const timestamp = await read(net, POOL_ADDR, POOL.commitments, a.note.commitment)
   if (timestamp === 0n) throw new Error('note missing from pool; retry sync')
   const note = {
@@ -792,10 +807,7 @@ async function withdraw(
     label: a.label,
     timestamp,
   }
-  // Membership is checked here rather than in the prover, so an unapproved
-  // label says so in words instead of failing an assert deep in the witness.
   leafIndexOf(state, commitmentLeaf(a.note.commitment, timestamp))
-  aspIndexOf(asp, a.label)
 
   // One input, one output: the change. Its value is settled by the event, which
   // is what lets `balance` follow the lineage afterwards without decrypting
@@ -844,7 +856,7 @@ async function withdraw(
   if (!relayed) {
     // No relayer, so no fee.
     const data = payoutRouting({ recipient, feeRecipient: recipient, feeAmount: 0n, nativeGas: 0n })
-    log(`Withdrawing ${amountOf(asset, value)} from #${a.index + 1n} to ${recipient}`)
+    log(`Withdrawing ${amountOf(asset, value)} from #${a.id} to ${recipient}`)
     if (a.note.value > value) log(`Change: ${amountOf(asset, a.note.value - value)}`)
     const spend = await proveSpend(value, data)
     const call = router
@@ -865,7 +877,7 @@ async function withdraw(
 
   const maxPercent = c.maxFeePercent ?? 1
   let r = await pickRelayer(v.relayer ? [v.relayer] : RELAYERS, asset, recipient, value, maxPercent)
-  log(`Withdrawing ${amountOf(asset, r.quote.amountSent)} from #${a.index + 1n} to ${recipient}`)
+  log(`Withdrawing ${amountOf(asset, r.quote.amountSent)} from #${a.id} to ${recipient}`)
   log(`Relayer: ${r.base} (fee: ${amountOf(asset, r.quote.feeAmount)})`)
   // A quote lives about a minute, and a slow machine can outlast it proving.
   // The proof binds the routing, not the relayer's signature over it, so a
@@ -952,7 +964,7 @@ async function ragequit(key: string | undefined, v: Flags, c: Common) {
   const { keys, root, owner } = await account(net, c)
   const ev = await sync(net)
   const { accounts } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
-  const a = accounts.find((x) => String(Number(x.index) + 1) === v.id!.replace(/^#/, ''))
+  const a = accounts.find((x) => x.id === v.id!.replace(/^#/, ''))
   if (!a) throw new UsageError(`no account #${v.id} (see: moneysurfer v2 balance)`)
   if (!spendable(a)) throw new UsageError(`account #${v.id} has nothing left`)
   const ks = await keystoreTree(net, ev)
