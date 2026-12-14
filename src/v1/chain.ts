@@ -545,9 +545,10 @@ export async function stateTree(net: RpcClient, p: Pool, ev: PoolEvents): Promis
     read(net, p.address, POOL.currentRoot),
     read(net, p.address, POOL.currentTreeSize),
   ])
-  if (BigInt(tree.size) !== size || tree.root !== root) {
+  if (BigInt(tree.size) !== size) {
     throw new Error(`state tree size mismatch (${tree.size} vs ${size}); retry sync`)
   }
+  if (tree.root !== root) throw new Error('state tree root mismatch; retry sync')
   return tree
 }
 

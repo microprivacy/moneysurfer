@@ -50,6 +50,8 @@ export type Note = {
 export type Account = {
   /** the deposit index within this tokenId */
   index: bigint
+  /** One-based CLI id, suffixed in log order if concurrent deposits reused the index. */
+  id: string
   tokenId: string
   label: bigint
   deposit: Deposit
@@ -95,18 +97,30 @@ export function recover(
     for (let i = 0n, misses = 0; misses < MISSES; i++) {
       const { noteSecret, depositSecret } = depositSecrets(rootSecret, tokenId, i, chainId)
       const ah = noteAddressHash(owner, noteSecret)
-      const d = mine.find((x) => {
-        const pre = precommitment(ah, tokenId, x.value)
-        return commitmentOf(pre, labelOf(pre, depositSecret)) === x.commitment
-      })
-      if (!d) {
+      let matches = 0
+      for (const d of mine) {
+        const pre = precommitment(ah, tokenId, d.value)
+        const label = labelOf(pre, depositSecret)
+        if (commitmentOf(pre, label) !== d.commitment) continue
+        matches++
+        const id = matches === 1 ? String(i + 1n) : `${i + 1n}.${matches}`
+        accounts.push(
+          follow(keys, rootSecret, owner, ev, noteSecret, {
+            index: i,
+            id,
+            tokenId,
+            label,
+            deposit: d,
+            ragequit: ragequits.get(label),
+          }),
+        )
+      }
+      if (!matches) {
         unused ??= i
         misses++
         continue
       }
       misses = 0
-      const label = labelOf(precommitment(ah, tokenId, d.value), depositSecret)
-      accounts.push(follow(keys, rootSecret, owner, tokenId, i, label, d, ev, ragequits.get(label), chainId))
     }
     nextIndex.set(tokenId.toLowerCase(), unused ?? 0n)
   }
@@ -118,16 +132,13 @@ function follow(
   keys: Keys,
   rootSecret: Uint8Array,
   owner: string,
-  tokenId: string,
-  index: bigint,
-  label: bigint,
-  deposit: Deposit,
   ev: PoolEvents,
-  ragequit: Ragequit | undefined,
-  chainId: number,
+  depositNoteSecret: bigint,
+  account: Pick<Account, 'index' | 'id' | 'tokenId' | 'label' | 'deposit' | 'ragequit'>,
 ): Account {
+  const { tokenId, deposit, label } = account
   let note: Note = {
-    noteSecret: depositSecrets(rootSecret, tokenId, index, chainId).noteSecret,
+    noteSecret: depositNoteSecret,
     tokenId,
     value: deposit.value,
     label,
@@ -154,5 +165,5 @@ function follow(
     note = { noteSecret, tokenId, value, label, commitment: guess, child }
     if (value === 0n) break
   }
-  return { index, tokenId, label, deposit, spends, ragequit, note, ...(lost && { lost }) }
+  return { ...account, spends, note, ...(lost && { lost }) }
 }

@@ -45,6 +45,7 @@ moneysurfer withdraw usdc 50 0xRecipient --chain optimism
 
 A deposit can be withdrawn once the ASP approves it (up to 7 days); until then
 `ragequit` returns it publicly.
+V1 supports `--dry-run` only for `withdraw`.
 
 ### V2
 
@@ -70,8 +71,11 @@ apart from its mainnet ones. Each chain reads through a default public RPC, and
 `--rpc-url` (or `MONEYSURFER_RPC`) with a key of your own replaces it. Like V1's, it
 reads every other chain when no `--chain` is given, and an `--rpc-url` serves the chain it is on.
 
+Use the ID shown by `balance` for `--id`. If concurrent deposits share an index,
+each has a separate ID, e.g. `1` and `1.2`.
+
 In both, `balance` reads only the chains the seed has found notes on or deposited to, once it
-knows of any; `--all-chains` reads every chain, for a seed used from another machine.
+knows of any. `--chain` always reads the selected chain; `--all-chains` reads every chain.
 
 Run `moneysurfer help` for all commands and options.
 

@@ -182,7 +182,11 @@ export const VAULT = createContract([
  */
 export const HEADROOM_PPM = 1n
 
+export const headroomPPM = (percent?: number) =>
+  percent === undefined ? HEADROOM_PPM : BigInt(Math.round(percent * 10_000))
+
 export const withHeadroom = (underlyingNeeded: bigint, ppm = HEADROOM_PPM): bigint => {
+  if (ppm === 0n) return underlyingNeeded
   const slack = (underlyingNeeded * ppm + 999_999n) / 1_000_000n
   return underlyingNeeded + (slack > 0n ? slack : 1n)
 }

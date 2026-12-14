@@ -15,7 +15,7 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { Decoder } from 'micro-eth-signer/abi.js'
 import { type Asset, pickAsset } from '../src/v2/chain.ts'
 import { decodePayoutRouting, payoutRouting } from '../src/v2/crypto.ts'
-import { explainRouterRevert, HEADROOM_PPM, ROUTER, ROUTER_ABI, ROUTER_ERRORS, withHeadroom } from '../src/v2/zap.ts'
+import { explainRouterRevert, headroomPPM, ROUTER, ROUTER_ABI, ROUTER_ERRORS, withHeadroom } from '../src/v2/zap.ts'
 
 type Vectors = { routerWithdraw: { tx: string; to: string; input: string } }
 
@@ -27,13 +27,14 @@ test("the slippage bound is the SDK's, to the unit", () => {
   // router.quote(...) at the block before inclusion returned 91831035, and the
   // calldata's maxUnderlyingIn was 91831127. One part per million, rounded up.
   assert.equal(withHeadroom(91_831_035n), 91_831_127n)
-  assert.equal(HEADROOM_PPM, 1n)
-  // Never zero slack, however small the amount: a bound equal to the quote
-  // would revert on the first wei of index accrual.
+  assert.equal(headroomPPM(), 1n)
+  // Default slack is at least one unit. An explicit zero pins the exact quote.
   assert.equal(withHeadroom(1n), 2n)
   assert.equal(withHeadroom(0n), 1n)
+  assert.equal(withHeadroom(1n, headroomPPM(0)), 1n)
+  assert.equal(withHeadroom(100_000_000n, headroomPPM(0)), 100_000_000n)
   // --max-fee-percent widens it; 1% is 10_000 ppm.
-  assert.equal(withHeadroom(10_000_000n, 10_000n), 10_100_000n)
+  assert.equal(withHeadroom(10_000_000n, headroomPPM(1)), 10_100_000n)
 })
 
 test('depositExactShares encodes the selector the router dispatches on', () => {
