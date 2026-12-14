@@ -250,18 +250,33 @@ async function syncCmd(chain?: number) {
 // deposit
 // ---------------------------------------------------------------------------
 /**
+ * Whether `owner` must zero its allowance before raising it to `amount`.
+ * USDT refuses to move an allowance from one nonzero value to another; most
+ * tokens don't, so try the approve as it stands and reset only if it reverts.
+ */
+async function needsReset(net: RpcClient, owner: string, p: Pool, allowance: bigint, amount: bigint) {
+  if (allowance === 0n) return false
+  const data = hex(ERC20.approve.encodeInput({ spender: p.entrypoint, value: amount }))
+  return !(await net.dryRun({ from: owner, to: p.asset, data })).success
+}
+
+const UNLIMITED = (1n << 256n) - 1n
+
+/**
  * Let the Entrypoint take `amount` of the pool's token, which its deposit
- * pulls. Exactly that much, so nothing stays approved once it has.
+ * pulls. From a wallet each approval is a transaction of its own, so grant it
+ * without limit once rather than on every deposit.
  */
 async function allow(net: RpcClient, signer: Signer, p: Pool, amount: bigint) {
   const allowance = await read(net, p.asset, ERC20.allowance, { owner: signer.address, spender: p.entrypoint })
   if (allowance >= amount) return
   const approve = (value: bigint) =>
     signer.send({ to: p.asset, data: ERC20.approve.encodeInput({ spender: p.entrypoint, value }) })
-  // USDT, for one, refuses to change an allowance from one nonzero value to another.
-  if (allowance > 0n) log(`reset the old allowance: ${await approve(0n)}`)
-  log(`approving the Entrypoint to take ${amountOf(p, amount)}`)
-  log(`approved: ${await approve(amount)}`)
+  if (await needsReset(net, signer.address, p, allowance, UNLIMITED)) {
+    log(`reset the old allowance: ${await approve(0n)}`)
+  }
+  log(`approving the Entrypoint to take any amount of ${p.symbol}, once, so later deposits skip this`)
+  log(`approved: ${await approve(UNLIMITED)}`)
 }
 
 /**
@@ -298,8 +313,12 @@ async function proposeDeposit(
       value: 0n,
       data: ERC20.approve.encodeInput({ spender: p.entrypoint, value }),
     })
-    // As from a wallet: exactly the amount, reset first where USDT would refuse.
-    if (allowance < amount) calls.push(...(allowance > 0n ? [approve(0n)] : []), approve(amount))
+    // Batched, the approval costs the owners no extra signature, so it stays
+    // exactly the amount; reset first where the token would refuse.
+    if (allowance < amount) {
+      const reset = await needsReset(net, safe, p, allowance, amount)
+      calls.push(...(reset ? [approve(0n)] : []), approve(amount))
+    }
   }
   calls.push(call)
   log(`proposing it to Safe ${safe} as ${signer.address}${calls.length > 1 ? ', batched with the approval' : ''}`)
@@ -687,7 +706,7 @@ export const HELP: string = `moneysurfer v1 -- Privacy Pools V1 from the command
   pools                              every pool the Entrypoints registered: minimum deposit, fee, size
   balance                            your accounts on every chain (or --chain), and what each holds
   sync                               pull every pool's events into the cache
-  deposit <pool> <amount>            deposit from your wallet (a token is approved first, exactly)
+  deposit <pool> <amount>            deposit from your wallet (a token is approved once, without limit)
   withdraw <pool> <amount|all> <to>  withdraw privately, through a relayer by default
        --id N                        from account #N (default: the first that can)
        --relayer URL | --self        a relayer of your choosing, or submit and pay gas yourself

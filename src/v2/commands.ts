@@ -399,20 +399,45 @@ async function register(c: Common) {
 // deposit
 // ---------------------------------------------------------------------------
 /**
- * Let `spender` take exactly `amount` of `token`, and no more. V1's rule,
- * kept: USDT refuses to move an allowance from one nonzero value to another,
- * so it is zeroed first.
+ * Whether `owner` must zero its allowance before raising it to `amount`.
+ * USDT refuses to move an allowance from one nonzero value to another; most
+ * tokens don't, so try the approve as it stands and reset only if it reverts.
  */
-async function allow(net: RpcClient, signer: Signer, token: string, spender: string, amount: bigint, what: string) {
+async function needsReset(
+  net: RpcClient,
+  owner: string,
+  token: string,
+  spender: string,
+  allowance: bigint,
+  amount: bigint,
+) {
+  if (allowance === 0n) return false
+  const data = hex(ERC20.approve.encodeInput({ spender, value: amount }))
+  return !(await net.dryRun({ from: owner, to: token, data })).success
+}
+
+const UNLIMITED = (1n << 256n) - 1n
+
+/**
+ * Let `spender` take `amount` of `token`. From a wallet each approval is a
+ * transaction of its own, so grant it without limit once rather than on every
+ * deposit.
+ */
+async function allow(net: RpcClient, signer: Signer, token: string, spender: string, amount: bigint, symbol: string) {
   const allowance = await read(net, token, ERC20.allowance, { owner: signer.address, spender })
   if (allowance >= amount) return
   const approve = (value: bigint) => signer.send({ to: token, data: ERC20.approve.encodeInput({ spender, value }) })
-  if (allowance > 0n) log(`reset the old allowance: ${await approve(0n)}`)
-  log(`approving ${spender} to take ${what}`)
-  log(`approved: ${await approve(amount)}`)
+  if (await needsReset(net, signer.address, token, spender, allowance, UNLIMITED)) {
+    log(`reset the old allowance: ${await approve(0n)}`)
+  }
+  log(`approving ${spender} to take any amount of ${symbol}, once, so later deposits skip this`)
+  log(`approved: ${await approve(UNLIMITED)}`)
 }
 
-/** The same approval as a SafeCall, for batching into one SafeTx. */
+/**
+ * The approval as SafeCalls, for batching into one SafeTx. It costs the owners
+ * no extra signature there, so it stays exactly `amount`.
+ */
 async function allowCalls(net: RpcClient, safe: string, token: string, spender: string, amount: bigint) {
   const allowance = await read(net, token, ERC20.allowance, { owner: safe, spender })
   if (allowance >= amount) return []
@@ -421,7 +446,8 @@ async function allowCalls(net: RpcClient, safe: string, token: string, spender: 
     value: 0n,
     data: ERC20.approve.encodeInput({ spender, value }),
   })
-  return [...(allowance > 0n ? [approve(0n)] : []), approve(amount)]
+  const reset = await needsReset(net, safe, token, spender, allowance, amount)
+  return [...(reset ? [approve(0n)] : []), approve(amount)]
 }
 
 async function deposit(key: string | undefined, amountArg: string | undefined, c: Common) {
@@ -532,14 +558,7 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
     if (held < approvalAmount) {
       throw new UsageError(`${signer.address} holds only ${formatUnits(held, u.decimals)} ${u.symbol}`)
     }
-    await allow(
-      net,
-      signer,
-      approvalToken,
-      approvalSpender,
-      approvalAmount,
-      `${formatUnits(approvalAmount, u.decimals)} ${u.symbol}`,
-    )
+    await allow(net, signer, approvalToken, approvalSpender, approvalAmount, u.symbol)
   }
   if (c.dryRun) {
     // The approval comes first in the real run, so simulating the deposit
@@ -549,7 +568,7 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
     out(
       JSON.stringify(
         {
-          approve: approvalToken && { token: approvalToken, spender: approvalSpender, amount: String(approvalAmount) },
+          approve: approvalToken && { token: approvalToken, spender: approvalSpender, amount: String(UNLIMITED) },
           to: call.to,
           value: `0x${call.value.toString(16)}`,
           data: hex(call.data),
@@ -1072,7 +1091,7 @@ export const HELP: string = `moneysurfer v2 -- Privacy Pools V2 from the command
   v2 pools                           every asset the Entrypoint takes: minimum, fee, notes
   v2 balance                         your notes on every chain (or --chain), and what each holds
   v2 sync                            pull the pool, keystore and ASP events into the cache
-  v2 deposit <asset> <amount>        deposit from your wallet (a token is approved first, exactly)
+  v2 deposit <asset> <amount>        deposit from your wallet (a token is approved once, without limit)
   v2 withdraw <asset> <amount|all> <to>   spend privately, through a relayer that pays the gas;
                                      <to> gets <amount> less its fee
        --id N                        from account #N (default: the first that can)
