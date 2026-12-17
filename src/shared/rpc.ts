@@ -101,6 +101,10 @@ export function rpc(url: string, { retry = true } = {}): RpcClient {
     if (body.error || (body.result === null && body.message)) {
       const error = typeof body.error === 'string' ? { message: body.error } : (body.error ?? { message: '' })
       const msg = `${method}: ${error.message || body.message}`
+      // Some gateways say only "invalid params" and put the block cap in data.
+      if (method === 'eth_getLogs' && typeof error.data === 'string' && RANGE_LIMIT.test(error.data)) {
+        throw new RangeLimitError(`${msg}: ${error.data}`)
+      }
       if (tooWide(msg)) throw new RangeLimitError(msg)
       if (unavailable(msg)) throw new UnavailableError(msg)
       throw Object.assign(new Error(msg), error)
