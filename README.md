@@ -71,6 +71,12 @@ apart from its mainnet ones. Each chain reads through a default public RPC, and
 `--rpc-url` (or `MONEYSURFER_RPC`) with a key of your own replaces it. Like V1's, it
 reads every other chain when no `--chain` is given, and an `--rpc-url` serves the chain it is on.
 
+V2 withdrawals use one approved note when possible and combine up to five in one
+transaction when needed. `all` spends **all approved, spendable notes** for the asset.
+If there are more than five, select a subset with `--id`, for example
+`moneysurfer v2 withdraw ppeth all 0xRecipient --id 1,2,3,4`.
+The first multi-note withdrawal downloads and verifies the required circuit.
+
 Use the ID shown by `balance` for `--id`. If concurrent deposits share an index,
 each has a separate ID, e.g. `1` and `1.2`.
 

@@ -104,16 +104,16 @@ export function recover(
         if (commitmentOf(pre, label) !== d.commitment) continue
         matches++
         const id = matches === 1 ? String(i + 1n) : `${i + 1n}.${matches}`
-        accounts.push(
-          follow(keys, rootSecret, owner, ev, noteSecret, {
-            index: i,
-            id,
-            tokenId,
-            label,
-            deposit: d,
-            ragequit: ragequits.get(label),
-          }),
-        )
+        accounts.push({
+          index: i,
+          id,
+          tokenId,
+          label,
+          deposit: d,
+          ragequit: ragequits.get(label),
+          spends: [],
+          note: { noteSecret, tokenId, label, value: d.value, commitment: d.commitment, child: -1 },
+        })
       }
       if (!matches) {
         unused ??= i
@@ -124,46 +124,40 @@ export function recover(
     }
     nextIndex.set(tokenId.toLowerCase(), unused ?? 0n)
   }
-  return { accounts, nextIndex }
-}
-
-/** Walk one lineage forward through the spends that touched it. */
-function follow(
-  keys: Keys,
-  rootSecret: Uint8Array,
-  owner: string,
-  ev: PoolEvents,
-  depositNoteSecret: bigint,
-  account: Pick<Account, 'index' | 'id' | 'tokenId' | 'label' | 'deposit' | 'ragequit'>,
-): Account {
-  const { tokenId, deposit, label } = account
-  let note: Note = {
-    noteSecret: depositNoteSecret,
-    tokenId,
-    value: deposit.value,
-    label,
-    commitment: deposit.commitment,
-    child: -1,
-  }
-  const spends: Transact[] = []
-  let lost: string | undefined
-  for (let child = 0; ; child++) {
-    const spent = nullifierOf(keys.privateNullifyingKey, note.commitment)
-    const t = ev.transacts.find((x) => x.nullifiers.includes(spent))
-    if (!t) break
-    spends.push(t)
-    // Our own spends leave exactly one change note, so its value is settled by
-    // the event: everything that went in, less what was unshielded. A spend
-    // with several outputs was not made by this client and cannot be followed.
-    const noteSecret = changeSecret(rootSecret, label, BigInt(child))
-    const value = note.value - t.amountOut
-    const guess = noteCommitment(owner, { noteSecret, tokenId, value, label })
-    if (!t.commitments.includes(guess)) {
-      lost = `${t.tx} left change this seed does not derive. Showing last known balance.`
-      break
+  // Replay in log order: a joint spend has one amountOut across all lineages.
+  const live = new Map<bigint, Account>()
+  const track = (a: Account) => live.set(nullifierOf(keys.privateNullifyingKey, a.note.commitment), a)
+  for (const a of accounts) track(a)
+  for (const t of ev.transacts) {
+    const inputs = t.nullifiers.map((n) => live.get(n)).filter((a) => a !== undefined)
+    if (!inputs.length) continue
+    for (const n of t.nullifiers) live.delete(n)
+    const value = inputs.reduce((sum, a) => sum + a.note.value, 0n) - t.amountOut
+    let change: Note | undefined
+    if (inputs.length === t.nullifiers.length && t.commitments.length === 1 && value >= 0n) {
+      for (const a of inputs) {
+        if (value > a.note.value) continue
+        const child = a.spends.length
+        const noteSecret = changeSecret(rootSecret, a.label, BigInt(child))
+        const note = { noteSecret, tokenId: a.tokenId, value, label: a.label, child }
+        const commitment = noteCommitment(owner, note)
+        if (commitment === t.commitments[0]) {
+          change = { ...note, commitment }
+          break
+        }
+      }
     }
-    note = { noteSecret, tokenId, value, label, commitment: guess, child }
-    if (value === 0n) break
+    for (const a of inputs) {
+      a.spends.push(t)
+      if (!change) {
+        a.lost = `${t.tx} left change this seed does not derive. Showing last known balance.`
+      } else if (a.label === change.label) {
+        a.note = change
+        if (value > 0n) track(a)
+      } else {
+        a.note.value = 0n
+      }
+    }
   }
-  return { ...account, spends, note, ...(lost && { lost }) }
+  return { accounts, nextIndex }
 }

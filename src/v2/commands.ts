@@ -33,7 +33,7 @@ import { batch, nextNonce, prepareSafeTx, proposeSafeTx, queuedWith, type SafeCa
 import { makeSigner, type Signer, signerAddress } from '../shared/signer.ts'
 import { markUsed, usedOf } from '../shared/used.ts'
 import { type Account, recover, spendable } from './account.ts'
-import { builtFrom, current, fetchArtifact, verificationKey } from './artifacts.ts'
+import { builtFrom, current, fetchArtifact, setup as setupCircuit, verificationKey } from './artifacts.ts'
 import {
   ASP,
   type AspSet,
@@ -69,6 +69,7 @@ import {
   readChains,
   rpcUrl,
   setChain,
+  transactCircuit,
   UsageError,
 } from './config.ts'
 import {
@@ -629,15 +630,20 @@ async function simulate(
 }
 
 /**
- * Where a proposal spending account `a` goes in the Safe's queue: after
+ * Where a spend goes in the Safe's queue: after
  * everything waiting, even one that spends the account already. Two of those
  * cannot both execute, so say so rather than quietly take the other's nonce.
  */
-async function spendNonce(net: RpcClient, safe: string, a: Account, privateNullifyingKey: bigint): Promise<bigint> {
+async function spendNonce(
+  net: RpcClient,
+  safe: string,
+  accounts: Account[],
+  privateNullifyingKey: bigint,
+): Promise<bigint> {
   const q = await safeQueue(net, chainId(), safe)
-  const same = queuedWith(q, nullifierOf(privateNullifyingKey, a.note.commitment))
-  if (same) {
-    log(`Conflict: nonce ${same.nonce} also spends #${a.id}. Reject one proposal.`)
+  for (const a of accounts) {
+    const same = queuedWith(q, nullifierOf(privateNullifyingKey, a.note.commitment))
+    if (same) log(`Conflict: nonce ${same.nonce} also spends #${a.id}. Reject one proposal.`)
   }
   return nextNonce(q)
 }
@@ -671,20 +677,39 @@ async function proposeCalls(net: RpcClient, c: Common, calls: SafeCall[], what: 
 // ---------------------------------------------------------------------------
 // withdraw -- a transact with one unshielded output
 // ---------------------------------------------------------------------------
-export function pickNote(accounts: Account[], amount: bigint | 'all', asp: AspSet, id?: string): Account {
-  if (id !== undefined) {
-    const a = accounts.find((x) => x.id === id.replace(/^#/, ''))
-    if (!a) throw new UsageError(`no account #${id} (see: moneysurfer v2 balance)`)
-    if (!spendable(a)) throw new UsageError(`account #${id} has nothing left to withdraw`)
-    aspIndexOf(asp, a.label)
-    return a
+export function pickNotes(accounts: Account[], amount: bigint | 'all', asp: AspSet, id?: string): Account[] {
+  let eligible: Account[]
+  if (id === undefined) {
+    const approved = new Set(asp.tree.levels[0])
+    eligible = accounts.filter((a) => spendable(a) && approved.has(aspLeaf(a.label)))
+  } else {
+    const ids = id.split(',').map((s) => s.trim().replace(/^#/, ''))
+    if (new Set(ids).size !== ids.length) throw new UsageError('duplicate account in --id')
+    eligible = ids.map((id) => {
+      const a = accounts.find((x) => x.id === id)
+      if (!a) throw new UsageError(`no account #${id} (see: moneysurfer v2 balance)`)
+      if (!spendable(a)) throw new UsageError(`account #${id} has nothing left to withdraw`)
+      aspIndexOf(asp, a.label)
+      return a
+    })
   }
-  const approved = new Set(asp.tree.levels[0])
-  const a = accounts.find(
-    (x) => spendable(x) && (amount === 'all' || x.note.value >= amount) && approved.has(aspLeaf(x.label)),
-  )
-  if (!a) throw new UsageError('no approved account holds that much (see: moneysurfer v2 balance)')
-  return a
+  if (!eligible.length) throw new UsageError('no approved spendable notes (see: moneysurfer v2 balance)')
+  if (amount !== 'all') {
+    if (amount <= 0n) throw new UsageError('withdrawal amount must be positive')
+    const single = eligible.find((a) => a.note.value >= amount)
+    if (single) return [single]
+    // Largest first minimizes input count and ensures change fits the first label.
+    eligible.sort((a, b) => Number(b.note.value - a.note.value))
+    let total = 0n
+    const last = eligible.findIndex((a) => {
+      total += a.note.value
+      return total >= amount
+    })
+    if (last < 0) throw new UsageError('insufficient approved balance (see: moneysurfer v2 balance)')
+    eligible = eligible.slice(0, last + 1)
+  }
+  if (eligible.length > 5) throw new UsageError('at most 5 notes per withdrawal; select a subset with --id 1,2,3')
+  return eligible
 }
 
 type Relayed = { base: string; details: Details; quote: Quote }
@@ -790,26 +815,31 @@ async function withdraw(
     )
   }
   const asp = await aspSet(net, log)
-  const a = pickNote(accounts, amount, asp, v.id)
-  const value = amount === 'all' ? a.note.value : amount
-  if (value <= 0n || value > a.note.value) {
-    throw new UsageError(`account #${a.id} holds ${amountOf(asset, a.note.value)}`)
-  }
+  const selected = pickNotes(accounts, amount, asp, v.id)
+  const total = selected.reduce((sum, a) => sum + a.note.value, 0n)
+  const value = amount === 'all' ? total : amount
+  const from = selected.map((a) => `#${a.id}`).join(', ')
+  const changeAccount = selected.reduce((a, b) => (a.note.value >= b.note.value ? a : b))
+  if (selected.length > 1) await setupCircuit(transactCircuit(selected.length, 1))
 
   const [state, ks] = await Promise.all([stateTree(net, ev), keystoreTree(net, ev)])
-  const timestamp = await read(net, POOL_ADDR, POOL.commitments, a.note.commitment)
-  if (timestamp === 0n) throw new Error('note missing from pool; retry sync')
-  const note = {
-    owner,
-    noteSecret: a.note.noteSecret,
-    tokenId: asset.tokenId,
-    value: a.note.value,
-    label: a.label,
-    timestamp,
-  }
-  leafIndexOf(state, commitmentLeaf(a.note.commitment, timestamp))
+  const inputs = await Promise.all(
+    selected.map(async (a) => {
+      const timestamp = await read(net, POOL_ADDR, POOL.commitments, a.note.commitment)
+      if (timestamp === 0n) throw new Error(`note #${a.id} missing from pool; retry sync`)
+      leafIndexOf(state, commitmentLeaf(a.note.commitment, timestamp))
+      return {
+        owner,
+        noteSecret: a.note.noteSecret,
+        tokenId: asset.tokenId,
+        value: a.note.value,
+        label: a.label,
+        timestamp,
+      }
+    }),
+  )
 
-  // One input, one output: the change. Its value is settled by the event, which
+  // One output: the change. Its value is settled by the event, which
   // is what lets `balance` follow the lineage afterwards without decrypting
   // anything. Every seal is fresh and the context binds it, so each proof
   // carries the note data it was proven against.
@@ -817,15 +847,15 @@ async function withdraw(
   const proveSpend = async (amountOut: bigint, data: Uint8Array): Promise<Spend> => {
     const change = {
       owner,
-      noteSecret: changeSecret(root, a.label, BigInt(a.spends.length)),
-      value: a.note.value - amountOut,
-      label: a.label,
+      noteSecret: changeSecret(root, changeAccount.label, BigInt(changeAccount.spends.length)),
+      value: total - amountOut,
+      label: changeAccount.label,
     }
     const notes = [selfNote(keys.viewingPublicKey, { ...change, tokenId: asset.tokenId })]
     log('Generating proof')
     const t = transactWitness(
       { owner, privateNullifyingKey: keys.privateNullifyingKey, privateRevocableKey: keys.privateRevocableKey },
-      [note],
+      inputs,
       [change],
       { state, keystore: ks, asp: asp.tree },
       { amountOut, context: transactContext(processor, data, notes) },
@@ -835,7 +865,12 @@ async function withdraw(
   const transactArgs = ({ proof, notes }: Spend, data: Uint8Array) => {
     const s = solidityProof(proof)
     return {
-      proof: { pA: s.pA, pB: s.pB, pC: s.pC, pubSignals: groupTransact(proof.publicSignals, 1, 1) },
+      proof: {
+        pA: s.pA,
+        pB: s.pB,
+        pC: s.pC,
+        pubSignals: groupTransact(proof.publicSignals, inputs.length, notes.length),
+      },
       transactParams: { processooor: processor, data },
       notes: notes.map((n) => ({ hint: hexToBytes(n.hint.slice(2)), ciphertext: n.ciphertext })),
     }
@@ -856,14 +891,20 @@ async function withdraw(
   if (!relayed) {
     // No relayer, so no fee.
     const data = payoutRouting({ recipient, feeRecipient: recipient, feeAmount: 0n, nativeGas: 0n })
-    log(`Withdrawing ${amountOf(asset, value)} from #${a.id} to ${recipient}`)
-    if (a.note.value > value) log(`Change: ${amountOf(asset, a.note.value - value)}`)
+    log(`Withdrawing ${amountOf(asset, value)} from ${from} to ${recipient}`)
+    if (total > value) log(`Change: ${amountOf(asset, total - value)}`)
     const spend = await proveSpend(value, data)
     const call = router
       ? (await redeemCall(spend, data, value)).call
       : { to: POOL_ADDR, value: 0n, data: POOL.transact.encodeInput(transactArgs(spend, data)) }
     if (c.safe)
-      return proposeCalls(net, c, [call], 'withdrawal', await spendNonce(net, c.safe, a, keys.privateNullifyingKey))
+      return proposeCalls(
+        net,
+        c,
+        [call],
+        'withdrawal',
+        await spendNonce(net, c.safe, selected, keys.privateNullifyingKey),
+      )
     await simulate(net, signer!.address, call, asset)
     if (c.dryRun) {
       log('Simulation passed')
@@ -877,7 +918,7 @@ async function withdraw(
 
   const maxPercent = c.maxFeePercent ?? 1
   let r = await pickRelayer(v.relayer ? [v.relayer] : RELAYERS, asset, recipient, value, maxPercent)
-  log(`Withdrawing ${amountOf(asset, r.quote.amountSent)} from #${a.id} to ${recipient}`)
+  log(`Withdrawing ${amountOf(asset, r.quote.amountSent)} from ${from} to ${recipient}`)
   log(`Relayer: ${r.base} (fee: ${amountOf(asset, r.quote.feeAmount)})`)
   // A quote lives about a minute, and a slow machine can outlast it proving.
   // The proof binds the routing, not the relayer's signature over it, so a
@@ -898,7 +939,7 @@ async function withdraw(
   }
 
   log(`Net: ${amountOf(asset, r.quote.amount)}`)
-  if (a.note.value > r.quote.amountSent) log(`Change: ${amountOf(asset, a.note.value - r.quote.amountSent)}`)
+  if (total > r.quote.amountSent) log(`Change: ${amountOf(asset, total - r.quote.amountSent)}`)
 
   // Simulate the full payout from the relayer's address.
   const redeem = router && (await redeemCall(spend, r.quote.data, r.quote.amount))
@@ -928,17 +969,18 @@ async function withdraw(
     )
     return
   }
-  const spent = nullifierOf(keys.privateNullifyingKey, a.note.commitment)
+  const spent = selected.map((a) => nullifierOf(keys.privateNullifyingKey, a.note.commitment))
   const tx = await relay(r.base, {
     quote: r.quote,
     ...spend,
-    inputs: 1,
+    inputs: inputs.length,
     redeem: redeem && { router: router.address, minUnderlyingOut: redeem.minUnderlyingOut },
   })
   log(`Pending: ${tx}`)
   // The chain, not the relayer, says when it is done.
   for (const deadline = Date.now() + 15 * 60_000; Date.now() < deadline; await sleep(4000)) {
-    if ((await read(net, POOL_ADDR, POOL.spentNullifiers, spent)) !== 0n) return log('Withdrawn')
+    const statuses = await Promise.all(spent.map((n) => read(net, POOL_ADDR, POOL.spentNullifiers, n)))
+    if (statuses.every((s) => s !== 0n)) return log('Withdrawn')
   }
   throw new Error('unconfirmed after 15 min. Check `moneysurfer v2 balance` before retrying.')
 }
@@ -983,7 +1025,7 @@ async function ragequit(key: string | undefined, v: Flags, c: Common) {
   const data = POOL.ragequit.encodeInput({ pA: s.pA, pB: s.pB, pC: s.pC, pubSignals: s.pubSignals as never })
   const call = { to: POOL_ADDR, value: 0n, data }
   if (c.safe)
-    return proposeCalls(net, c, [call], 'ragequit', await spendNonce(net, c.safe, a, keys.privateNullifyingKey))
+    return proposeCalls(net, c, [call], 'ragequit', await spendNonce(net, c.safe, [a], keys.privateNullifyingKey))
   const signer = await signerFor(net, c, owner)
   await simulate(net, signer.address, call, asset)
   if (c.dryRun) return out(JSON.stringify({ to: call.to, data: hex(data) }, null, 2))
@@ -1054,7 +1096,8 @@ export const HELP: string = `moneysurfer v2 -- Privacy Pools V2 from the command
   v2 deposit <asset> <amount>        deposit (unlimited wallet approval)
   v2 withdraw <asset> <amount|all> <to>
                                      withdraw via relayer, fee deducted
-       --id N                        select account #N (default: first eligible)
+                                     combine up to 5 approved notes; all spends all eligible notes
+       --id N[,N...]                 restrict selection to these accounts
        --relayer URL                 override the default relayer
        --self | --safe SAFE          pay gas directly; <to> must be the sender unless wrapped
        --owner ADDR                  spend ADDR's notes with --safe

@@ -22,9 +22,9 @@ import { test } from 'node:test'
 import { x25519 } from '@noble/curves/ed25519.js'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { symbolKey, uniqueKeys } from '../src/shared/symbols.ts'
-import { recover, spendable } from '../src/v2/account.ts'
+import { noteCommitment, recover, spendable } from '../src/v2/account.ts'
 import type { Deposit, PoolEvents, Transact } from '../src/v2/chain.ts'
-import { pickNote } from '../src/v2/commands.ts'
+import { pickNotes } from '../src/v2/commands.ts'
 import {
   APP_IDENTIFIER,
   aspLeaf,
@@ -182,8 +182,10 @@ test('concurrent deposits at one index remain separately selectable', () => {
   assert.equal(nextIndex.get(TOKEN.toLowerCase()), 2n)
   const tree = new LeanIMT(accounts.map((a) => aspLeaf(a.label)))
   const asp = { tree, root: tree.root, source: 'test' }
-  assert.equal(pickNote(accounts, 'all', asp, '#1.2').deposit, deposits[1])
-  assert.equal(pickNote(accounts, 'all', asp, '1').deposit, deposits[0])
+  assert.equal(pickNotes(accounts, 'all', asp, '#1.2')[0]!.deposit, deposits[1])
+  assert.equal(pickNotes(accounts, 'all', asp, '1')[0]!.deposit, deposits[0])
+  assert.deepEqual(pickNotes(accounts, 'all', asp, '1,#1.2'), accounts.slice(0, 2))
+  assert.throws(() => pickNotes(accounts, 'all', asp, '1,#1'), /duplicate/)
 })
 
 test('withdraw skips unapproved notes unless explicitly selected', () => {
@@ -191,10 +193,51 @@ test('withdraw skips unapproved notes unless explicitly selected', () => {
   const { accounts } = recover(deriveKeys(SEED), SEED, OWNER, [TOKEN], events({ deposits }), 1)
   const tree = new LeanIMT(accounts.slice(1).map((a) => aspLeaf(a.label)))
   const asp = { tree, root: tree.root, source: 'test' }
-  assert.equal(pickNote(accounts, 'all', asp).id, '2')
-  assert.equal(pickNote(accounts, 250n, asp).id, '3')
-  assert.throws(() => pickNote(accounts, 400n, asp), /no approved account/)
-  assert.throws(() => pickNote(accounts, 'all', asp, '1'), /lacks ASP approval/)
+  assert.deepEqual(pickNotes(accounts, 'all', asp), accounts.slice(1))
+  assert.deepEqual(pickNotes(accounts, 250n, asp), [accounts[2]])
+  assert.deepEqual(pickNotes(accounts, 400n, asp), [accounts[2], accounts[1]])
+  assert.throws(() => pickNotes(accounts, 401n, asp), /insufficient/)
+  assert.throws(() => pickNotes(accounts, 250n, asp, '2'), /insufficient/)
+  assert.throws(() => pickNotes(accounts, 'all', asp, '2,1'), /lacks ASP approval/)
+})
+
+test('withdraw never silently truncates all at the circuit limit', () => {
+  const deposits = Array.from({ length: 6 }, (_, i) => depositEvent(BigInt(i), BigInt(i + 1)))
+  const { accounts } = recover(deriveKeys(SEED), SEED, OWNER, [TOKEN], events({ deposits }), 1)
+  const tree = new LeanIMT(accounts.map((a) => aspLeaf(a.label)))
+  const asp = { tree, root: tree.root, source: 'test' }
+  assert.throws(() => pickNotes(accounts, 'all', asp), /at most 5/)
+  assert.throws(() => pickNotes(accounts, 21n, asp), /at most 5/)
+  assert.equal(pickNotes(accounts, 20n, asp).length, 5)
+})
+
+test('joint withdrawals recover change once and can spend it again', () => {
+  const keys = deriveKeys(SEED)
+  const ev = events({ deposits: [depositEvent(0n, 100n), depositEvent(1n, 200n), depositEvent(2n, 100n)] })
+  const scan = () => recover(keys, SEED, OWNER, [TOKEN], ev, 1).accounts
+  const label = scan()[1]!.label
+  const change = (child: bigint, value: bigint) =>
+    noteCommitment(OWNER, { tokenId: TOKEN, label, noteSecret: changeSecret(SEED, label, child), value })
+  const spend = (commitments: bigint[], amountOut: bigint, output: bigint) =>
+    ev.transacts.push({
+      ...at,
+      tokenId: TOKEN,
+      processooor: OWNER,
+      amountOut,
+      nullifiers: commitments.map((c) => nullifier(keys.privateNullifyingKey, c)),
+      commitments: [output],
+    })
+  const [a, b, c] = ev.deposits.map((d) => d.commitment)
+  spend([b!], 30n, change(0n, 170n))
+  spend([a!, change(0n, 170n)], 230n, change(1n, 40n))
+  const accounts = scan()
+  assert.deepEqual(
+    accounts.map((a) => a.note.value),
+    [0n, 40n, 100n],
+  )
+  assert.equal(accounts[1]!.note.commitment, change(1n, 40n))
+  spend([change(1n, 40n), c!], 140n, change(2n, 0n))
+  assert.ok(scan().every((a) => !a.lost && !spendable(a) && a.note.value === 0n))
 })
 
 test("someone else's deposit is not mistaken for ours", () => {
