@@ -81,6 +81,25 @@ for (const [n, m] of [
   })
 }
 
+test('four independent deposits can withdraw together with partial or zero change', {
+  ...(have('transact_4x1', 'wasm') ? {} : { skip: 'no wasm' }),
+}, async () => {
+  const notes = [70n, 100n, 99n, 98n].map((value) =>
+    depositNote(account.owner, generateSecret(), generateSecret(), NATIVE, value, TS),
+  )
+  const trees = {
+    state: new LeanIMT(notes.map(noteLeaf)),
+    keystore: new LeanIMT([accountLeaf(account), generateSecret()]),
+    asp: new LeanIMT(notes.map((n) => aspLeaf(n.label))),
+  }
+  const w = await witnessCalculator(load('transact_4x1', 'wasm'))
+  for (const value of [0n, 17n]) {
+    const change = { owner: account.owner, noteSecret: generateSecret(), value, label: notes[1]!.label }
+    const t = transact(account, notes, [change], trees, { context: generateSecret(), amountOut: 367n - value })
+    assert.deepEqual(w(t.input).slice(1, 6), [...t.nullifiers, ...t.commitments])
+  }
+})
+
 test('the ASP leaf is the hashed label, not the label', {
   ...(have('transact_1x1', 'wasm') ? {} : { skip: 'no wasm' }),
 }, async () => {
