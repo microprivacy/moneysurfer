@@ -54,6 +54,10 @@ A withdrawal goes through 0xbow's relayer, which pays the gas and takes its fee 
 does it, so `<to>` gets ETH, USDC or USDT. With `--self` or `--safe` you submit it instead,
 and then `<to>` has to be the submitter unless the asset is wrapped: the pool pays
 `msg.sender`, and only a relayer's contract or the asset's router splits the payout.
+Safe proposals normally go after the last queued nonce. To replace a pending proposal, repeat
+the command with `--safe SAFE_ADDRESS --safe-nonce 5` and the corrected arguments. Both proposals
+can stay visible until one executes. The replacement needs its own signatures.
+
 `--safe` also spends the Safe's own notes; add `--owner ADDR` to have it submit a withdrawal of
 ADDR's notes instead, proposed by any owner or delegate.
 

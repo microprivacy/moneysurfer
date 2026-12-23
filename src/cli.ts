@@ -39,6 +39,7 @@ const section = (help: string) => help.split('\n').slice(2).join('\n').replace(/
 /** The flags both protocols take, so `v1 --help` and `v2 --help` list them too. */
 const SHARED = `shared by both:
   --safe SAFE                        propose a Safe transaction (Safe owns the deposit)
+  --safe-nonce N                     propose at nonce N instead of appending to the Safe queue
   --rpc-url URL                      override the default RPC
   --all-chains                       scan all chains for balance
   --threads N                        prover threads (default: all cores)
@@ -103,9 +104,18 @@ try {
   const maxFeePercent = v['max-fee-percent'] === undefined ? undefined : Number(v['max-fee-percent'])
   if (maxFeePercent !== undefined && !(maxFeePercent >= 0 && maxFeePercent <= 10))
     throw new UsageError('--max-fee-percent must be from 0 to 10')
+  const nonce = v['safe-nonce']
+  if (nonce !== undefined) {
+    if (!v.safe) throw new UsageError('--safe-nonce requires --safe')
+    if (!['register', 'deposit', 'withdraw', 'ragequit'].includes(head))
+      throw new UsageError('--safe-nonce requires a Safe proposal')
+    if (!/^\d+$/.test(nonce) || BigInt(nonce) >= 1n << 256n)
+      throw new UsageError('--safe-nonce must be an unsigned 256-bit decimal integer')
+  }
   const common: Common = {
     threads,
     safe: v.safe === undefined ? undefined : checksummed(v.safe),
+    safeNonce: nonce === undefined ? undefined : BigInt(nonce),
     owner: v.owner === undefined ? undefined : checksummed(v.owner),
     maxFeePercent,
     dryRun: v['dry-run'] ?? false,
