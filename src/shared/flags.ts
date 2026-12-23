@@ -23,6 +23,7 @@ export const OPTIONS = {
   relayer: { type: 'string' },
   self: { type: 'boolean' },
   safe: { type: 'string' },
+  'safe-nonce': { type: 'string' },
   'max-fee-percent': { type: 'string' },
   'dry-run': { type: 'boolean' },
   'private-key': { type: 'string' },
@@ -45,6 +46,7 @@ export type Flags = {
   relayer?: string
   self?: boolean
   safe?: string
+  'safe-nonce'?: string
   'max-fee-percent'?: string
   'dry-run'?: boolean
   'private-key'?: string
@@ -61,6 +63,7 @@ export type Common = {
   threads: number
   /** propose to this Safe instead of sending; it is also the depositor and the owner, unless V2's --owner says otherwise */
   safe?: string
+  safeNonce?: bigint
   /** V2's withdraw: whose notes the Safe spends */
   owner?: string
   sig: SignerOpts

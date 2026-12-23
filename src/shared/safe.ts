@@ -87,11 +87,13 @@ export async function safeNonce(net: RpcClient, chainId: number, safe: string): 
 }
 
 /** The Safe's on-chain nonce, and the proposals waiting in its queue from there on. */
-export type SafeQueue = { nonce: bigint; queued: { nonce: bigint; data: string }[] }
+export type SafeQueue = { nonce: bigint; requested?: bigint; queued: { nonce: bigint; data: string }[] }
 
 /** What the Safe Transaction Service holds for the Safe, not yet executed. */
-export async function safeQueue(net: RpcClient, chainId: number, safe: string): Promise<SafeQueue> {
+export async function safeQueue(net: RpcClient, chainId: number, safe: string, requested?: bigint): Promise<SafeQueue> {
   const nonce = await safeNonce(net, chainId, safe)
+  if (requested !== undefined && requested < nonce)
+    throw new UsageError(`Safe nonce ${requested} already used; current nonce is ${nonce}`)
   const queued: SafeQueue['queued'] = []
   let url: string | null =
     `${SAFE_TX_SERVICE}/${safePrefix(chainId)}/api/v1/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&limit=100`
@@ -105,18 +107,19 @@ export async function safeQueue(net: RpcClient, chainId: number, safe: string): 
     for (const r of page.results) queued.push({ nonce: BigInt(r.nonce), data: (r.data ?? '0x').toLowerCase() })
     url = page.next
   }
-  return { nonce, queued }
+  return { nonce, requested, queued }
 }
 
 /** The queued proposal whose calldata carries `value` as a 32-byte word: a precommitment, a nullifier hash. */
-export const queuedWith = (q: SafeQueue, value: bigint) =>
-  q.queued.find((t) => t.data.includes(value.toString(16).padStart(64, '0')))
+export const queuedWith = (q: SafeQueue, value: bigint, exceptNonce?: bigint) =>
+  q.queued.find((t) => t.nonce !== exceptNonce && t.data.includes(value.toString(16).padStart(64, '0')))
 
 /**
  * The nonce for a new proposal: after everything queued. One at a nonce a
  * queued proposal holds could only ever replace it.
  */
-export const nextNonce = (q: SafeQueue) => q.queued.reduce((n, t) => (t.nonce >= n ? t.nonce + 1n : n), q.nonce)
+export const nextNonce = (q: SafeQueue) =>
+  q.requested ?? q.queued.reduce((n, t) => (t.nonce >= n ? t.nonce + 1n : n), q.nonce)
 
 /** A call for the Safe to make; operation 1 (delegatecall) only for a batch(). */
 export type SafeCall = { to: string; value: bigint; data: Uint8Array; operation?: 0 | 1 }

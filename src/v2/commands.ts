@@ -476,7 +476,7 @@ async function deposit(key: string | undefined, amountArg: string | undefined, c
   const ev = await sync(net)
   const { accounts, nextIndex } = recover(keys, root, owner, [asset.tokenId], ev, chainId())
   const used = new Set(accounts.map((a) => a.index))
-  const queue = c.safe ? await safeQueue(net, chainId(), c.safe) : undefined
+  const queue = c.safe ? await safeQueue(net, chainId(), c.safe, c.safeNonce) : undefined
   const waiting = queue ? queuedDeposits(queue, asset.tokenId) : []
   let index = nextIndex.get(asset.tokenId.toLowerCase()) ?? 0n
   for (;;) {
@@ -636,13 +636,13 @@ async function simulate(
  */
 async function spendNonce(
   net: RpcClient,
-  safe: string,
+  c: Common,
   accounts: Account[],
   privateNullifyingKey: bigint,
 ): Promise<bigint> {
-  const q = await safeQueue(net, chainId(), safe)
+  const q = await safeQueue(net, chainId(), c.safe!, c.safeNonce)
   for (const a of accounts) {
-    const same = queuedWith(q, nullifierOf(privateNullifyingKey, a.note.commitment))
+    const same = queuedWith(q, nullifierOf(privateNullifyingKey, a.note.commitment), q.requested)
     if (same) log(`Conflict: nonce ${same.nonce} also spends #${a.id}. Reject one proposal.`)
   }
   return nextNonce(q)
@@ -658,17 +658,25 @@ async function proposeCalls(net: RpcClient, c: Common, calls: SafeCall[], what: 
   const safe = c.safe!
   // After everything already waiting, unless the caller placed it: a proposal
   // queued behind one that has not executed yet would only revert.
-  const nonce = at ?? nextNonce(await safeQueue(net, chainId(), safe))
+  const nonce = at ?? nextNonce(await safeQueue(net, chainId(), safe, c.safeNonce))
   const call = calls.length > 1 ? batch(calls) : calls[0]!
   // prepareSafeTx simulates the call as the Safe would run it, so a dry run
   // still proves the batch executes -- it just never asks anyone to sign.
   if (c.dryRun) {
     const { safeTxHash } = await prepareSafeTx(net, chainId(), safe, call, nonce)
-    out(JSON.stringify({ safe, safeTxHash, to: call.to, value: String(call.value), data: hex(call.data) }, null, 2))
+    const preview = {
+      safe,
+      nonce: String(nonce),
+      safeTxHash,
+      to: call.to,
+      value: String(call.value),
+      data: hex(call.data),
+    }
+    out(JSON.stringify(preview, null, 2))
     return
   }
   const signer = await makeSigner(net, chainId(), c.sig)
-  log(`Proposing ${what} to Safe ${safe}`)
+  log(`Proposing ${what} to Safe ${safe} at nonce ${nonce}`)
   const { safeTxHash, queue } = await proposeSafeTx({ net, chainId: chainId(), safe, signer, call, nonce })
   log(`Proposed (nonce ${nonce}): ${safeTxHash}`)
   log(queue)
@@ -898,13 +906,7 @@ async function withdraw(
       ? (await redeemCall(spend, data, value)).call
       : { to: POOL_ADDR, value: 0n, data: POOL.transact.encodeInput(transactArgs(spend, data)) }
     if (c.safe)
-      return proposeCalls(
-        net,
-        c,
-        [call],
-        'withdrawal',
-        await spendNonce(net, c.safe, selected, keys.privateNullifyingKey),
-      )
+      return proposeCalls(net, c, [call], 'withdrawal', await spendNonce(net, c, selected, keys.privateNullifyingKey))
     await simulate(net, signer!.address, call, asset)
     if (c.dryRun) {
       log('Simulation passed')
@@ -1024,8 +1026,7 @@ async function ragequit(key: string | undefined, v: Flags, c: Common) {
   const s = solidityProof(proof)
   const data = POOL.ragequit.encodeInput({ pA: s.pA, pB: s.pB, pC: s.pC, pubSignals: s.pubSignals as never })
   const call = { to: POOL_ADDR, value: 0n, data }
-  if (c.safe)
-    return proposeCalls(net, c, [call], 'ragequit', await spendNonce(net, c.safe, [a], keys.privateNullifyingKey))
+  if (c.safe) return proposeCalls(net, c, [call], 'ragequit', await spendNonce(net, c, [a], keys.privateNullifyingKey))
   const signer = await signerFor(net, c, owner)
   await simulate(net, signer.address, call, asset)
   if (c.dryRun) return out(JSON.stringify({ to: call.to, data: hex(data) }, null, 2))

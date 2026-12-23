@@ -282,7 +282,7 @@ async function allow(net: RpcClient, signer: Signer, p: Pool, amount: bigint) {
  * cannot both execute, so say so rather than quietly take the other's nonce.
  */
 function spendNonce(q: SafeQueue, a: Account): bigint {
-  const same = queuedWith(q, nullifierHash(a.note.secrets))
+  const same = queuedWith(q, nullifierHash(a.note.secrets), q.requested)
   if (same) {
     log(`Conflict: nonce ${same.nonce} also spends #${a.index + 1n}. Reject one proposal.`)
   }
@@ -337,6 +337,7 @@ async function deposit(
   chainId: number,
   sig: SignerOpts,
   safe?: string,
+  safeNonce?: bigint,
 ) {
   if (!key || !amountArg) throw new UsageError('usage: moneysurfer deposit <pool> <amount>')
   const { net, p, scope, nextIndex } = await loadPool(chainId, key)
@@ -353,7 +354,7 @@ async function deposit(
   const signer = await makeSigner(net, chainId, sig)
   // With --safe the Safe deposits -- and is then the depositor, the one
   // address that can ragequit. The signer only proposes.
-  const queue = safe ? await safeQueue(net, chainId, safe) : undefined
+  const queue = safe ? await safeQueue(net, chainId, safe, safeNonce) : undefined
   const from = safe ?? signer.address
   const token = p.asset !== NATIVE
   if (token) {
@@ -411,6 +412,7 @@ type WithdrawOpts = SignerOpts & {
   relayer?: string
   self?: boolean
   safe?: string
+  safeNonce?: bigint
   maxFeePercent: number
   dryRun?: boolean
   threads: number
@@ -501,7 +503,7 @@ async function withdraw(
   // A --self or --safe signer, and the Safe, are resolved before syncing and
   // proving, so a misconfiguration fails in a second rather than after all that.
   const signer = (o.self || o.safe) && !o.dryRun ? await makeSigner(net, chainId, o) : undefined
-  const queue = o.safe ? await safeQueue(net, chainId, o.safe) : undefined
+  const queue = o.safe ? await safeQueue(net, chainId, o.safe, o.safeNonce) : undefined
   const asp = await aspSet(net, p, scope, log)
   const a = pickAccount(accounts, asp, amount, o.id)
   const nonce = queue && spendNonce(queue, a)
@@ -636,7 +638,7 @@ async function withdraw(
 async function ragequit(
   key: string | undefined,
   chainId: number,
-  o: SignerOpts & { id?: string; threads: number; safe?: string },
+  o: SignerOpts & { id?: string; threads: number; safe?: string; safeNonce?: bigint },
 ) {
   if (!key || o.id === undefined) throw new UsageError('usage: moneysurfer ragequit <pool> --id N')
   const { net, p, accounts } = await loadPool(chainId, key)
@@ -644,7 +646,7 @@ async function ragequit(
   if (!a) throw new UsageError(`no account #${o.id} (see: moneysurfer balance)`)
   if (!spendable(a)) throw new UsageError(`account #${o.id} has nothing left`)
   const signer = await makeSigner(net, chainId, o)
-  const queue = o.safe ? await safeQueue(net, chainId, o.safe) : undefined
+  const queue = o.safe ? await safeQueue(net, chainId, o.safe, o.safeNonce) : undefined
   const depositor = addr.addChecksum(await read(net, p.address, POOL.depositors, a.label))
   if (depositor.toLowerCase() !== (o.safe ?? signer.address).toLowerCase()) {
     throw new UsageError(`ragequit requires depositor ${depositor}${o.safe ? '' : ' (use --safe for a Safe)'}`)
@@ -716,7 +718,7 @@ export async function run(cmd: string, rest: string[], v: Flags, c: Common): Pro
     pools: () => poolsCmd(chain),
     balance: () => balance(chain, v['all-chains']),
     sync: () => syncCmd(chain),
-    deposit: () => deposit(rest[0], rest[1], chain ?? 1, c.sig, c.safe),
+    deposit: () => deposit(rest[0], rest[1], chain ?? 1, c.sig, c.safe, c.safeNonce),
     withdraw: () =>
       withdraw(rest[0], rest[1], rest[2], chain ?? 1, {
         ...c.sig,
@@ -724,11 +726,13 @@ export async function run(cmd: string, rest: string[], v: Flags, c: Common): Pro
         relayer: v.relayer,
         self: v.self,
         safe: c.safe,
+        safeNonce: c.safeNonce,
         maxFeePercent: c.maxFeePercent ?? 1,
         dryRun: c.dryRun,
         threads: c.threads,
       }),
-    ragequit: () => ragequit(rest[0], chain ?? 1, { ...c.sig, id: v.id, threads: c.threads, safe: c.safe }),
+    ragequit: () =>
+      ragequit(rest[0], chain ?? 1, { ...c.sig, id: v.id, threads: c.threads, safe: c.safe, safeNonce: c.safeNonce }),
   }
   if (!Object.hasOwn(commands, cmd)) throw new UsageError(`unknown v1 command '${cmd}'. See \`moneysurfer v1 --help\``)
   await commands[cmd]!()
