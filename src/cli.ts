@@ -48,7 +48,7 @@ const SHARED = `shared by both:
 signing (default: Frame or wallet at --rpc-url):
   --private-key PK | MONEYSURFER_PRIVATE_KEY, --account NAME, --keystore FILE, --from ADDR
 
-env: MONEYSURFER_HOME, MONEYSURFER_ASSETS, MONEYSURFER_SAFE_TX_SERVICE, MONEYSURFER_CHUNK,
+env: MONEYSURFER_HOME, MONEYSURFER_ASSETS, MONEYSURFER_SAFE_TX_SERVICE, SAFE_API_KEY, MONEYSURFER_CHUNK,
      MONEYSURFER_PRIVATE_KEY, MONEYSURFER_KEYSTORE_PASSWORD`
 
 const HELP = `moneysurfer -- Lightweight CLI for Privacy Pools V1 and V2

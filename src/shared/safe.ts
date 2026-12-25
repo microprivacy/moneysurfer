@@ -89,6 +89,11 @@ export async function safeNonce(net: RpcClient, chainId: number, safe: string): 
 /** The Safe's on-chain nonce, and the proposals waiting in its queue from there on. */
 export type SafeQueue = { nonce: bigint; requested?: bigint; queued: { nonce: bigint; data: string }[] }
 
+function safeHeaders(url: string): Record<string, string> {
+  const key = process.env.SAFE_API_KEY?.trim()
+  return key && new URL(url).origin === 'https://api.safe.global' ? { Authorization: `Bearer ${key}` } : {}
+}
+
 /** What the Safe Transaction Service holds for the Safe, not yet executed. */
 export async function safeQueue(net: RpcClient, chainId: number, safe: string, requested?: bigint): Promise<SafeQueue> {
   const nonce = await safeNonce(net, chainId, safe)
@@ -98,7 +103,7 @@ export async function safeQueue(net: RpcClient, chainId: number, safe: string, r
   let url: string | null =
     `${SAFE_TX_SERVICE}/${safePrefix(chainId)}/api/v1/safes/${safe}/multisig-transactions/?executed=false&nonce__gte=${nonce}&limit=100`
   while (url) {
-    const res = await fetch(url, { signal: AbortSignal.timeout(30_000) })
+    const res = await fetch(url, { headers: safeHeaders(url), signal: AbortSignal.timeout(30_000) })
     if (!res.ok) throw new Error(`Safe queue unavailable (HTTP ${res.status})`)
     const page = (await res.json()) as {
       next: string | null
@@ -230,7 +235,7 @@ export async function proposeSafeTx(o: {
   const { to, value, data, operation, safeTxGas, baseGas, gasPrice, nonce } = typed.message
   const res = await fetch(`${SAFE_TX_SERVICE}/${prefix}/api/v1/safes/${o.safe}/multisig-transactions/`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { ...safeHeaders(SAFE_TX_SERVICE), 'content-type': 'application/json' },
     body: JSON.stringify(
       {
         to,
